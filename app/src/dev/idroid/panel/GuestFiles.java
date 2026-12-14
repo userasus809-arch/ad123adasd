@@ -49,6 +49,7 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        copy(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root, device);

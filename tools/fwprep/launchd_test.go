@@ -163,7 +163,7 @@ func TestDNSJob(t *testing.T) {
 // and Find My services, v17 bookassetd, and v18 the Wallet and Screen Time widgets' data
 // services.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -233,6 +233,10 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
+	const policyKey = "/System/Library/LaunchDaemons/com.apple.gamepolicyd.plist"
+	policy := map[string]any{"Label": "com.apple.gamepolicyd", "MachServices": map[string]any{"com.example.policy": true}}
+	original[policyKey] = policy
+	overrides["com.apple.gamepolicyd"] = true
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
@@ -280,6 +284,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 	}
 	jobs := doc["LaunchDaemons"].(map[string]any)
 	job, ok := jobs[chronodKey].(map[string]any)
+	if !reflect.DeepEqual(jobs[policyKey], policy) {
+		t.Errorf("gamepolicyd job = %#v, want its Mach services restored", jobs[policyKey])
+	}
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
@@ -310,6 +317,9 @@ func repruneRoot(t *testing.T, stamp string, fresh bool) {
 		if _, ok := disabled[label]; ok {
 			t.Errorf("%s still in disabled.plist", label)
 		}
+	}
+	if _, ok := disabled["com.apple.gamepolicyd"]; ok {
+		t.Error("gamepolicyd still in disabled.plist")
 	}
 	if disabled[fairplay] != true {
 		t.Error("fairplayd.A2 not in disabled.plist")
@@ -1711,7 +1721,7 @@ func TestEnsureMacDNSJob(t *testing.T) {
 				"Label":            "com.apple.mDNSResponder.reloaded",
 				"ProgramArguments": []any{"/usr/sbin/mDNSResponder"},
 				"MachServices": map[string]any{
-					"com.apple.dnssd.service":        true,
+					"com.apple.dnssd.service":         true,
 					"com.apple.mDNSResponder.control": true,
 				},
 			},

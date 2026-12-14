@@ -137,8 +137,9 @@ jobs:
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java
           java -cp build/host/java-classes dev.idroid.panel.FirmwareRangeTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
-            app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java
+            app/src/dev/idroid/panel/Panel{Outbox,Output}.java tests/host/Panel{Outbox,Output}Test.java
           java -cp build/host/java-classes dev.idroid.panel.PanelOutboxTest
+          java -cp build/host/java-classes dev.idroid.panel.PanelOutputTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java
           java -cp build/host/java-classes dev.idroid.panel.OrientationLockSyncTest

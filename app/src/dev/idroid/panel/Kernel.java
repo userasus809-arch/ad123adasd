@@ -83,6 +83,9 @@ final class Kernel {
         if (device.ios()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+            Keyboard.bootArguments(cmd);
+            MouseState.bootArguments(cmd, Mouse.devices());
+            Gamepad.bootArguments(cmd);
         }
         // Read once so a change during startup takes effect on the next boot.
         boolean camera = device != Device.PHONE || c.getSharedPreferences("panel", Context.MODE_PRIVATE)
