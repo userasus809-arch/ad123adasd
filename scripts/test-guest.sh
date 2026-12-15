@@ -17,6 +17,7 @@ TESTS="${*:-foundation installtxn spawn fork appfork xpcreply xpcburst manyports
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
 if [ -z "$*" ]; then TESTS="$TESTS micaccess"; fi
+if [ -z "$*" ]; then TESTS="$TESTS taskdyld"; fi
 if [ "${IDROID_PREPARE:-}" != skip ]; then
   # The isolated HID tests stage themselves. Only prepare the shared system
   # (which stops a running shell guest) if a test actually needs it.
@@ -36,6 +37,11 @@ for t in $TESTS; do
   fi
 done
 if [ -z "$*" ] && [ "$HOST" = 1 ]; then
-  if scripts/test-host.sh 2>&1 | grep -q '^done$'; then echo "ok      locktest (host)"; else echo "FAILED  locktest (host)"; failed=1; fi
+  if host_out=$(scripts/test-host.sh 2>&1) && printf '%s\n' "$host_out" | grep -q '^done$'; then
+    echo "ok      locktest (host)"
+  else
+    echo "FAILED  locktest (host)"
+    failed=1
+  fi
 fi
 exit $failed

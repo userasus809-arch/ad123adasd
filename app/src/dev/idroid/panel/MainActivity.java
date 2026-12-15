@@ -634,7 +634,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openCameraLink() {
-        if (camera != null) return;
+        if (camera != null) { camera.resume(); return; }
         try { camera = new CameraLink(this); }
         catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
@@ -668,7 +668,7 @@ public final class MainActivity extends Activity {
         if (small) {
             inputFocus(false);
             panel.cancelTouches();
-            if (camera != null) { camera.close(); camera = null; }
+            if (camera != null) camera.pause();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
@@ -881,6 +881,7 @@ public final class MainActivity extends Activity {
         bootWatch = new Thread(() -> {
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
+                if (boot != Kernel.generation()) return;  // let go of the old activity
                 if (!Kernel.ended()) continue;
                 Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 String why = Kernel.why(app);
@@ -967,7 +968,7 @@ public final class MainActivity extends Activity {
         LocationLink.stop(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (orientationLock != null) orientationLock.stop();
-        if (camera != null) { camera.close(); camera = null; }
+        if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
         panel.sampleFrames();
@@ -992,6 +993,7 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         if (visible != null && visible.get() == this) visible = null;
         if (Kernel.onEnd == end) Kernel.onEnd = null;
+        if (camera != null) { camera.close(); camera = null; }
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();
     }
