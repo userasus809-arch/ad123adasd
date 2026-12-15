@@ -49,7 +49,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] [--gamepad SLOT VID PID FLAGS UUID NAME]... "
           "[--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "/guest/program [args...]\n");
@@ -173,6 +173,7 @@ int main(int argc, char** argv) {
       k.name[length] = 0;
       i += 6;
     }
+    else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -277,6 +278,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes

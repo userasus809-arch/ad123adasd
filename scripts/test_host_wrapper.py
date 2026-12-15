@@ -31,6 +31,7 @@ EXPECTED_HOST_ORDER = [
     "msgtest",
     "memobjtest",
     "iokittest",
+    "scalertest",
     "signtest",
     "semtest",
     "codesigntest",
@@ -49,6 +50,7 @@ EXPECTED_HOST_ORDER = [
     "shareabletest",
     "threadinfotest",
     "shmtest",
+    "inocachetest",
     "workqtest",
     "locktest",
 ]

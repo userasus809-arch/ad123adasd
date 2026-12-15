@@ -124,6 +124,11 @@ final class PanelLink {
         if (ms != null) ms.refreshDisplayRotation();
     }
 
+    /** True once the activity has retired this link, not on a temporary disconnect. */
+    boolean stopped() {
+        return !running;
+    }
+
     void stop() {
         HostSocket s;
         Thread r, w;

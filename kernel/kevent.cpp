@@ -3,6 +3,8 @@
 #include "kevent.h"
 
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -240,7 +242,7 @@ void wl_hash_insert(uint64_t id, int kq) {
 
 int g_epoll = -1;
 pthread_t g_epoll_thread;
-constexpr int kSockBits = 1024;
+constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
 // A sparse set of unconnected streams. A dup shares the socket's serial even
 // after the original descriptor is closed, including above kSockBits.
@@ -414,6 +416,19 @@ bool is_sock_connecting(int fd) {
   if (connect_started(fd)) return true;
   // An accepted or inherited socket can already be connected without a local connect.
   if (waiting_socket(fd)) return false;
+  // A TCP socket duplicated or inherited while in non-blocking connect() is in
+  // TCP_SYN_SENT, where getpeername() still returns ENOTCONN. Query TCP_INFO directly
+  // so EVFILT_SOCK arms on it too, while keeping closed and listening TCP sockets quiet.
+  struct tcp_info ti{};
+  socklen_t tilen = sizeof ti;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 && tilen >= 1) {
+    if (ti.tcpi_state != TCP_CLOSE && ti.tcpi_state != TCP_LISTEN) {
+      mark_tracked_fd(fd);
+      set_sock_connecting(fd, true);
+      return true;
+    }
+    return false;
+  }
   sockaddr_storage ss{};
   socklen_t len = sizeof ss;
   return getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) == 0;
@@ -1058,6 +1073,11 @@ int apply(int kq, const Kev& c) {
       k.kev.data = c.data;
       timer_set(k);
     }
+    // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
+    // and inactive (epoll_arm is a no-op if already armed or edge-watched).
+    if (k.enabled && !k.active && !(c.flags & EV_DISABLE) &&
+        (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE))
+      epoll_arm(i);
   }
   if (c.filter == EVFILT_USER) {
     uint32_t ctrl = c.fflags & 0xc0000000u, ff = c.fflags & 0x00ffffffu;
@@ -1100,6 +1120,20 @@ bool wl_stale(const Kev& c) {
   return (cur & mask) != (c.ext[3] & mask);
 }
 
+// EVFILT_WRITE's data in XNU: the room left in the send buffer. Writers size their next
+// write by it (CFNetwork's socket streams, libdispatch's write sources), and 0 reads as a
+// full buffer although the descriptor is writable. Linux's SO_SNDBUF is twice what it
+// queues (the rest is bookkeeping); SIOCOUTQ is what is queued and not yet acknowledged.
+// One at least: epoll said there is room. Not a socket: 0, as before.
+int send_space(int fd) {
+  int buf = 0, queued = 0;
+  socklen_t len = sizeof buf;
+  if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, &len) != 0) return 0;
+  if (ioctl(fd, TIOCOUTQ, &queued) != 0) queued = 0;
+  int room = buf / 2 - queued;
+  return room > 0 ? room : 1;
+}
+
 // Called with g_lock held; may drop it to receive a message.
 bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool stack_data) {
   Knote& k = g_knotes[i];
@@ -1132,6 +1166,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         socklen_t len = sizeof listening;
         avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
       }
+      if (k.kev.filter == EVFILT_WRITE) avail = send_space(fd);
       out->data = avail;
       k.active = false;
       break;
@@ -1729,7 +1764,7 @@ void socket_waiting(int fd) {
 }
 
 void fd_duplicated(int from, int to) {
-  if (from == to) return;
+  if (from < 0 || to < 0 || from == to) return;
   // A nonblocking connect has already left g_waiting, even before it has a peer.
   if (from < kSockBits && to < kSockBits && g_nwaiting_atomic.load(std::memory_order_acquire) == 0 &&
       !ever_tracked_fd(from) && !ever_tracked_fd(to))
@@ -1785,6 +1820,7 @@ void socket_ready(int fd) {
 }
 
 void fd_gone(int fd) {
+  if (fd < 0) return;
   if (fd < kSockBits && g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(fd)) return;
   KevHold h;
   release_queue_fd(fd);
@@ -1861,14 +1897,16 @@ void reset_after_fork() {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
-  memset(g_sock_connecting, 0, sizeof g_sock_connecting);
+  for (auto& w : g_sock_connecting)
+    if (w) w = 0;
   // Spawn file actions can replace inherited descriptors without fd_closed.
   g_nwaiting = 0;
   g_nwaiting_atomic.store(0, std::memory_order_relaxed);
   g_ntimer_knotes = 0;
   g_timer_next_deadline = UINT64_MAX;
   g_timer_wake_mono_ns = UINT64_MAX;
-  for (auto& w : g_ever_tracked_fd) w.store(0, std::memory_order_relaxed);
+  for (auto& w : g_ever_tracked_fd)
+    if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
   // Only what the parent used is written: the tables are megabytes, and a page that is
   // written becomes this process's own (every guest process is a fork of its parent).
   for (int i = 0; i < g_knote_end; ++i) {
@@ -1958,6 +1996,17 @@ trap::Sys kqueue_create() {
     }
   }
   return trap::Sys::fail(d::ENOMEM_);
+}
+
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  KevHold h;
+  if (fd == g_epoll) return true;
+  if (fd >= kEdgeFdMin) {
+    for (int i = 0; i < g_knote_end; ++i)
+      if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
+  }
+  return false;
 }
 
 // kevent(kq, changelist, nchanges, eventlist, nevents, timeout)
