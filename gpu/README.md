@@ -396,6 +396,13 @@ or stencil, additional planes, stand-in or copy-out resolves,
 `StoreAndMultisampleResolve` and layered rendering keep their stores. The dynamic
 rendering path is unchanged.
 
+The decoder supplies the union of the scissors only when it bounds every draw.
+A cleared scratch colour used to veto this hint even when the pass discarded it.
+For single-sample passes without resolves, the final discard variant now also
+uses the hint if every retained colour loads. The ordinary and resumed variants
+keep the original area. A visible clear still covers the full target, and the
+smaller area still expands to the required tile boundaries.
+
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
 `gpu/patches/metal2vulkan` makes five optional features per-device instead of part of the
@@ -434,6 +441,13 @@ was itself such a split draw: the in-pass barrier orders it as it orders the
 split's own triangles. On an Adreno 750 this removed 40 to 50% of the restarts
 Core Animation's material layers cause; the `reims-vgpu: passes over` line in the
 GPU host's log counts them.
+
+After the first split, ordinary colour draws can also leave the rendering open
+when their scissors are disjoint from the next split fetch. A 4 × 8 grid
+conservatively tracks their union across intervening split draws; a shared cell
+forces a restart even if the actual pixels do not overlap. No draw, triangle or
+in-pass barrier is removed. Devices with rasterization ordering do not split.
+
 The workaround skips draws with visibility results and
 non-indexed draws whose vertex shader reads draw bases.
 
