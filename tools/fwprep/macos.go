@@ -1795,6 +1795,39 @@ func refreshMacDefaultWallpaper(root string) error {
 	return applyMacDefaultWallpaper(root)
 }
 
+// The Apps launcher asks Spotlight to show its application browser. This
+// release disables the Spotlight agent when Campo is enabled, but we prune
+// com.apple.campo. Keep the other feature flags and existing Dock layout.
+func enableMacApps(root string) error {
+	path := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")
+	flags := map[string]any{}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if _, err := plist.Unmarshal(raw, &flags); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	campo, _ := flags["Campo"].(map[string]any)
+	if campo == nil {
+		campo = map[string]any{}
+	}
+	if campo["Enabled"] == false {
+		return nil
+	}
+	campo["Enabled"] = false
+	flags["Campo"] = campo
+	data, err := plist.Marshal(flags, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
 // ensureMacFramebufferPrefs sets hardware cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
@@ -2168,7 +2201,11 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 
+	if err := enableMacApps(root); err != nil {
+		return err
+	}
 	dockApps := [][2]string{
+		{"Apps", "file:///System/Applications/Apps.app"},
 		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},

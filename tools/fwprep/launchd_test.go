@@ -1572,6 +1572,44 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		t.Fatalf("admin groupmembers = %#v, want darwin GUID", guids)
 	}
 
+	// Apps is only useful if the launcher has a service to handle its request.
+	dock, err := os.ReadFile(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prefs map[string]any
+	if _, err := plist.Unmarshal(dock, &prefs); err != nil {
+		t.Fatal(err)
+	}
+	tiles, _ := prefs["persistent-apps"].([]any)
+	if len(tiles) < 2 {
+		t.Fatalf("missing Dock apps: %v", tiles)
+	}
+	first := tiles[0].(map[string]any)["tile-data"].(map[string]any)
+	if first["file-data"].(map[string]any)["_CFURLString"] != "file:///System/Applications/Apps.app" {
+		t.Errorf("first Dock app: %v", first)
+	}
+	flags := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")
+	checkFlags := func(want map[string]any) {
+		t.Helper()
+		b, err := os.ReadFile(flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if _, err := plist.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("IntelligenceFlow: got %v (%v), want %v", got, err, want)
+		}
+	}
+	checkFlags(map[string]any{"Campo": map[string]any{"Enabled": false}})
+	if err := writePlist(flags, map[string]any{"Other": true, "Campo": map[string]any{"Enabled": true, "Extra": "keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := enableMacApps(root); err != nil {
+		t.Fatal(err)
+	}
+	checkFlags(map[string]any{"Other": true, "Campo": map[string]any{"Enabled": false, "Extra": "keep"}})
+
 	// Verify 8-bit framebuffer prefs.
 	rawWS, err := os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.windowserver.plist"))
 	if err != nil {
