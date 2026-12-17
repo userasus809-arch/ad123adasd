@@ -11,7 +11,6 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
-import android.net.MacAddress;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
@@ -20,17 +19,13 @@ import android.net.TransportInfo;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
-import android.net.wifi.WifiNetworkSpecifier;
 import android.os.Build;
-import android.util.Log;
 
-import java.io.Closeable;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Method;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
@@ -56,9 +51,7 @@ final class WifiLink {
     private static final int SCAN_MAGIC = 0x53574449;  // 'IDWS'
     private static final int CMD_MAGIC = 0x43574449;   // 'IDWC'
 
-    private static final String TAG = "iDroid";
     private static final int CMD_SCAN = 1;
-    private static final int ASSOC_ARG_RAW_HEX_PMK = 0x10000000;
 
     private static final int MAX_SCAN_RESULTS = 64;
     private static final int MAX_SCAN_IE_BYTES = 512;
@@ -96,10 +89,6 @@ final class WifiLink {
     private int pokeGen;
     private Thread worker;
     private ConnectivityManager.NetworkCallback networkCallback;
-    private ConnectivityManager.NetworkCallback specifierCallback;
-    private Closeable specifierAutoApprove;
-    private String targetSsid;
-    private boolean targetIsCarPlay;
     private BroadcastReceiver receiver;
 
     private WifiLink(Context c) {
@@ -273,248 +262,6 @@ final class WifiLink {
             }
         }
         if (t != null) t.interrupt();
-        clearSpecifierRequest();
-    }
-
-    private void clearSpecifierRequest() {
-        ConnectivityManager.NetworkCallback oldCb;
-        Closeable oldApprove;
-        synchronized (lock) {
-            oldCb = specifierCallback;
-            specifierCallback = null;
-            oldApprove = specifierAutoApprove;
-            specifierAutoApprove = null;
-        }
-        if (oldApprove != null) {
-            try {
-                oldApprove.close();
-            } catch (IOException ignored) {
-            }
-        }
-        if (oldCb != null) {
-            ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
-            if (cm != null) {
-                try {
-                    cm.unregisterNetworkCallback(oldCb);
-                } catch (IllegalArgumentException ignored) {
-                }
-            }
-        }
-    }
-
-    private static boolean applyPreferSecondarySta(WifiNetworkSpecifier.Builder builder) {
-        if (Build.VERSION.SDK_INT < 29 || builder == null) return false;
-        try {
-            Method m = builder.getClass().getMethod("setPreferSecondarySta", boolean.class);
-            m.invoke(builder, true);
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private static boolean applyIsHiddenSsid(WifiNetworkSpecifier.Builder builder, boolean hidden) {
-        if (Build.VERSION.SDK_INT < 29 || builder == null || !hidden) return false;
-        try {
-            Method m = builder.getClass().getMethod("setIsHiddenSsid", boolean.class);
-            m.invoke(builder, true);
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private static boolean isPureSaeCapabilities(String caps) {
-        if (caps == null || caps.isEmpty()) return false;
-        String upper = caps.toUpperCase();
-        return upper.contains("SAE") && !upper.contains("PSK");
-    }
-
-    private static String cleanSsidString(String s) {
-        if (s == null) return "";
-        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
-            return s.substring(1, s.length() - 1);
-        }
-        return s;
-    }
-
-    /**
-     * Associates with the target SoftAP or infrastructure Wi-Fi network.
-     * <ul>
-     *   <li>When {@code forCarPlay && !rawHexPmk}, prefers a local-only {@link WifiNetworkSpecifier}
-     *       request ({@code removeCapability(NET_CAPABILITY_INTERNET)}, {@code ROLE_CLIENT_LOCAL_ONLY},
-     *       Android 14+ {@code setPreferSecondarySta(true)} and {@code setIsHiddenSsid(hidden)} via
-     *       reflection, never calling {@code setAvoidUnvalidated}) with 3-tier privilege handling:
-     *       Root pre-approval, Shizuku ADB {@code INetworkRequestMatchCallback} auto-select +
-     *       {@code disableWifiAutojoin}, or standard unprivileged system dialog. Falls back to
-     *       {@link HostPrivilege#connectWifiPrimaryAsync} on failure.</li>
-     *   <li>When {@code !forCarPlay || rawHexPmk} (64-hex PMK), connects directly via
-     *       {@link HostPrivilege#connectWifiPrimaryAsync}, relying on {@code en0}/{@code en1} auto
-     *       routing.</li>
-     * </ul>
-     */
-    @SuppressWarnings("deprecation")
-    void associateInternal(int cmdSeq, String ssid, String bssid, String psk,
-                           int authUpper, boolean forCarPlay) {
-        if (ssid == null || ssid.isEmpty()) return;
-        final boolean rawHexPmk = (authUpper & ASSOC_ARG_RAW_HEX_PMK) != 0 || HostPrivilege.isHex64(psk);
-        final int cleanAuthUpper = authUpper & ~ASSOC_ARG_RAW_HEX_PMK;
-        final String explicitBssid = HostPrivilege.isValidMac(bssid) ? bssid : null;
-
-        ScanResult best = null;
-        WifiManager wm = app.getSystemService(WifiManager.class);
-        if (wm != null) {
-            try {
-                List<ScanResult> scans = HostPrivilege.isAvailable()
-                        ? HostPrivilege.getPrivilegedWifiScanResults()
-                        : null;
-                if (scans == null || scans.isEmpty()) {
-                    scans = wm.getScanResults();
-                }
-                if (scans != null) {
-                    for (ScanResult sr : scans) {
-                        if (sr == null || !ssid.equals(cleanSsidString(sr.SSID))) continue;
-                        if (explicitBssid != null && sr.BSSID != null
-                                && explicitBssid.equalsIgnoreCase(sr.BSSID)) {
-                            best = sr;
-                            break;
-                        }
-                        if (best == null) {
-                            best = sr;
-                        } else {
-                            boolean sr5g = sr.frequency >= 4900;
-                            boolean best5g = best.frequency >= 4900;
-                            if ((sr5g && !best5g) || (sr5g == best5g && sr.level > best.level)) {
-                                best = sr;
-                            }
-                        }
-                    }
-                }
-            } catch (SecurityException ignored) {
-            }
-        }
-        final boolean seenInScan = (best != null);
-        final boolean pureSae = !rawHexPmk && (seenInScan
-                ? isPureSaeCapabilities(best.capabilities)
-                : ((cleanAuthUpper & 0x11000) != 0 && (cleanAuthUpper & 0x18) == 0));
-        final boolean hidden = !seenInScan;
-        final boolean allowAutojoin = !forCarPlay;
-
-        clearSpecifierRequest();
-        synchronized (lock) {
-            targetSsid = ssid;
-            targetIsCarPlay = forCarPlay;
-        }
-
-        if (forCarPlay && !rawHexPmk) {
-            if (requestLocalOnlySpecifier(cmdSeq, ssid, explicitBssid, psk, pureSae, hidden, allowAutojoin)) {
-                return;
-            }
-        }
-
-        connectPrimaryFallback(cmdSeq, ssid, psk, rawHexPmk, pureSae, hidden, allowAutojoin);
-    }
-
-    private boolean requestLocalOnlySpecifier(int cmdSeq, String ssid, String explicitBssid,
-                                              String psk, boolean pureSae, boolean hidden,
-                                              boolean allowAutojoin) {
-        if (Build.VERSION.SDK_INT < 29) return false;
-        ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
-        if (cm == null) return false;
-        try {
-            // 3-tier privilege alignment for ROLE_CLIENT_LOCAL_ONLY:
-            //   1) Root (uid=0): pre-approve package in WifiNetworkFactory (zero popup, su fallback).
-            //   2) Shizuku ADB (uid=2000): register INetworkRequestMatchCallback auto-select.
-            //   3) Unprivileged: standard system confirmation dialog (no hidden API crash).
-            Closeable autoApprove = null;
-            if (HostPrivilege.isAvailable()) {
-                HostPrivilege.setWifiEnabled(true);
-                if (HostPrivilege.isRootTier()) {
-                    HostPrivilege.preApproveWifiNetworkSpecifier(app.getPackageName());
-                } else {
-                    autoApprove = HostPrivilege.registerWifiSpecifierAutoApprove(
-                            ssid, psk, pureSae, hidden, null);
-                }
-            }
-
-            WifiNetworkSpecifier.Builder sb = new WifiNetworkSpecifier.Builder().setSsid(ssid);
-            if (explicitBssid != null) {
-                sb.setBssid(MacAddress.fromString(explicitBssid));
-            }
-            if (psk != null && !psk.isEmpty()) {
-                if (pureSae) sb.setWpa3Passphrase(psk);
-                else sb.setWpa2Passphrase(psk);
-            }
-            applyPreferSecondarySta(sb);
-            applyIsHiddenSsid(sb, hidden);
-
-            NetworkRequest nr = new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .setNetworkSpecifier(sb.build())
-                    .build();
-
-            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
-                @Override
-                public void onAvailable(Network network) {
-                    if (HostPrivilege.isAvailable()) {
-                        WifiInfo wi = HostPrivilege.getPrivilegedConnectionInfo();
-                        if (wi != null && wi.getNetworkId() >= 0) {
-                            HostPrivilege.disableWifiAutojoin(wi.getNetworkId());
-                        }
-                    }
-                    onWifiAvailable(cm, network);
-                }
-
-                @Override
-                public void onUnavailable() {
-                    Log.w(TAG, "local-only WifiNetworkSpecifier unavailable for " + ssid
-                            + ", falling back to connectWifiPrimaryAsync");
-                    clearSpecifierRequest();
-                    connectPrimaryFallback(cmdSeq, ssid, psk, false, pureSae, hidden, allowAutojoin);
-                }
-
-                @Override
-                public void onLost(Network network) {
-                    onWifiLost(network);
-                }
-            };
-            synchronized (lock) {
-                specifierCallback = cb;
-                specifierAutoApprove = autoApprove;
-            }
-            cm.requestNetwork(nr, cb);
-            return true;
-        } catch (Throwable t) {
-            Log.w(TAG, "local-only WifiNetworkSpecifier failed", t);
-            clearSpecifierRequest();
-            return false;
-        }
-    }
-
-    private void connectPrimaryFallback(int cmdSeq, String ssid, String psk, boolean rawHexPmk,
-                                        boolean pureSae, boolean hidden, boolean allowAutojoin) {
-        if (!HostPrivilege.isAvailable()) return;
-        HostPrivilege.setWifiEnabled(true);
-        HostPrivilege.connectWifiPrimaryAsync(
-                ssid, psk, rawHexPmk, pureSae, hidden, allowAutojoin,
-                new HostPrivilege.ConnectCallback() {
-                    @Override
-                    public void onAccepted() {
-                        if (!allowAutojoin) {
-                            WifiInfo wi = HostPrivilege.getPrivilegedConnectionInfo();
-                            if (wi != null && wi.getNetworkId() >= 0) {
-                                HostPrivilege.disableWifiAutojoin(wi.getNetworkId());
-                            }
-                        }
-                        publishIfStarted();
-                    }
-
-                    @Override
-                    public void onFailure(int reason) {
-                        Log.w(TAG, "connectWifiPrimaryAsync failed seq=" + cmdSeq + " reason=" + reason);
-                    }
-                });
     }
 
     private ConnectivityManager.NetworkCallback createNetworkCallback(ConnectivityManager cm) {

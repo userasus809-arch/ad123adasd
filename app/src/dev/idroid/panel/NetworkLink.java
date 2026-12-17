@@ -511,14 +511,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 if (n != null && (wifiNet == null || !n.equals(wifiNet))) return n;
             }
         }
-        if (cellularNet != null && (wifiNet == null || !cellularNet.equals(wifiNet))) {
-            return cellularNet;
-        }
-        if (nonWifiNets != null) {
-            for (T n : nonWifiNets) {
-                if (n != null && (wifiNet == null || !n.equals(wifiNet))) return n;
-            }
-        }
         return null;
     }
 
@@ -615,27 +607,28 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         LinkedHashSet<T> ordered = new LinkedHashSet<>();
         boolean preferNonWifi = wifiNet != null && !wifiValidated;
         if (preferNonWifi) {
+            // Keep route/DNS publication strictly aligned with selectEn1Target(): only validated
+            // VPNs (not riding unvalidated Wi-Fi) and validated non-Wi-Fi networks qualify for en1.
+            T primary = selectEn1Target(
+                    validatedVpns,
+                    vpnsOnUnvalidatedWifi,
+                    nonWifiNets,
+                    cellularNet,
+                    nonWifiNets,
+                    wifiNet);
+            if (primary != null) ordered.add(primary);
             if (validatedVpns != null) {
                 for (T vpn : validatedVpns) {
-                    if (vpn == null) continue;
+                    if (vpn == null || vpn.equals(wifiNet)) continue;
                     if (vpnsOnUnvalidatedWifi != null && vpnsOnUnvalidatedWifi.contains(vpn)) continue;
                     ordered.add(vpn);
                 }
             }
-            if (vpnNets != null) {
-                for (T vpn : vpnNets) {
-                    if (vpn == null) continue;
-                    if (vpnsOnUnvalidatedWifi != null && vpnsOnUnvalidatedWifi.contains(vpn)) continue;
-                    ordered.add(vpn);
-                }
-            }
-            if (cellularNet != null && !cellularNet.equals(wifiNet)) ordered.add(cellularNet);
             if (nonWifiNets != null) {
                 for (T n : nonWifiNets) {
                     if (n != null && !n.equals(wifiNet)) ordered.add(n);
                 }
             }
-            if (defaultNet != null && !defaultNet.equals(wifiNet)) ordered.add(defaultNet);
             return new ArrayList<>(ordered);
         }
         if (validatedVpns != null) ordered.addAll(validatedVpns);
@@ -663,7 +656,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 wifiNetwork,
                 wifiValidated,
                 cellularNetwork,
-                validatedNonWifiNetworks.isEmpty() ? nonWifiNetworks : validatedNonWifiNetworks,
+                validatedNonWifiNetworks,
                 vpnNetworks,
                 validatedVpnNetworks,
                 vpnOnUnvalidatedWifi);

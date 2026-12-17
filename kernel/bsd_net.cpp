@@ -3528,8 +3528,27 @@ bool dns_publisher_alive() {
 // network's plaintext DNS resolvers. When network-v4 is empty (IPv6-only
 // cellular with a stacked 464XLAT CLAT link), accept only the RFC 7335 CLAT
 // source prefix 192.0.0.0/29.
+uint32_t wan_bound_ipv4_source() {
+  if (!wifi::enabled() || wan_ifindex() != kWanInterfaceIndex) return net_ipv4_source();
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return 0;
+  sockaddr_in dest{}, src{};
+  dest.sin_family = AF_INET;
+  dest.sin_port = htons(80);
+  dest.sin_addr.s_addr = htonl(0xc0000201);
+  maybe_bind_network(fd, reinterpret_cast<const sockaddr*>(&dest));
+  socklen_t len = sizeof src;
+  uint32_t out = 0;
+  if (connect(fd, reinterpret_cast<const sockaddr*>(&dest), sizeof dest) == 0 &&
+      getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len) == 0) {
+    out = src.sin_addr.s_addr;
+  }
+  close(fd);
+  return out;
+}
+
 bool network_v4_matches_source() {
-  uint32_t src = net_ipv4_source();
+  uint32_t src = wan_bound_ipv4_source();
   if (src == 0) return false;
   char v4_path[path::kMax + 32];
   snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
@@ -3974,6 +3993,7 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     uint8_t resp[512];
     ssize_t r = -1;
+    maybe_bind_network(fd, reinterpret_cast<const sockaddr*>(&servers[s].addr));
     if (connect(fd, reinterpret_cast<const sockaddr*>(&servers[s].addr), servers[s].len) == 0 &&
         send(fd, pkt, qlen, MSG_NOSIGNAL) == static_cast<ssize_t>(qlen)) {
       r = recv(fd, resp, sizeof resp, 0);
@@ -4342,6 +4362,15 @@ Sys resolve4(const uint64_t* a) {
 
   uint8_t stage[256] = {};
   const size_t stage_cap = std::min<size_t>(cap, sizeof stage);
+  // In dual-NIC mode (en1 active), Android's dnsproxyd still resolves over Android's
+  // default network (which may be offline CarPlay Wi-Fi). Query the selected WAN's
+  // published resolvers directly with socket binding to en1 instead.
+  if (wifi::enabled() && wan_ifindex() == kWanInterfaceIndex) {
+    resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+    if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
+    if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::err(errno));
   timeval tv{5, 0};

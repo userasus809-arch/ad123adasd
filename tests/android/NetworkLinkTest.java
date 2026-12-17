@@ -49,14 +49,39 @@ public final class NetworkLinkTest {
                 Collections.singletonList("wifi"),
                 "wifi") == null, "en1 never binds to Wi-Fi");
 
-        // orderNetworksForWan puts validated non-Wi-Fi VPN first when Wi-Fi is unvalidated.
+        // en1 must NEVER fall back to unvalidated cellular or non-Wi-Fi networks.
+        check(NetworkLink.selectEn1Target(
+                Collections.emptyList(),
+                Collections.emptySet(),
+                Collections.emptyList(),
+                "cell-unvalidated",
+                Collections.singletonList("cell-unvalidated"),
+                "wifi") == null, "en1 requires validated WAN");
+
+        // orderNetworksForWan puts validated non-Wi-Fi VPN first when Wi-Fi is unvalidated,
+        // matching selectEn1Target() even if an unvalidated VPN exists.
         List<String> order = NetworkLink.orderNetworksForWan(
                 "wifi", "wifi", false, "cell",
                 Collections.singletonList("cell"),
-                Arrays.asList("vpn-carplay", "vpn-cell"),
+                Arrays.asList("vpn-unvalidated", "vpn-carplay", "vpn-cell"),
                 Arrays.asList("vpn-carplay", "vpn-cell"),
                 Collections.singleton("vpn-carplay"));
         check(!order.isEmpty() && "vpn-cell".equals(order.get(0)),
                 "orderNetworksForWan prefers validated VPN not on unvalidated Wi-Fi");
+        check(!order.contains("vpn-unvalidated"),
+                "orderNetworksForWan skips unvalidated VPN when Wi-Fi is unvalidated");
+        check(!order.contains("wifi"),
+                "orderNetworksForWan excludes unvalidated Wi-Fi from WAN");
+
+        // When only unvalidated cellular exists while Wi-Fi is unvalidated, publication and
+        // socket binding both return empty/null consistently.
+        List<String> unvalidatedOnly = NetworkLink.orderNetworksForWan(
+                "wifi", "wifi", false, "cell-unvalidated",
+                Collections.emptyList(),
+                Collections.singletonList("vpn-unvalidated"),
+                Collections.emptyList(),
+                Collections.emptySet());
+        check(unvalidatedOnly.isEmpty(),
+                "orderNetworksForWan returns empty when no validated WAN exists");
     }
 }
