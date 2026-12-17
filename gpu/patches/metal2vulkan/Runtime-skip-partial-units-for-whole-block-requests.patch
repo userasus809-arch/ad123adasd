@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 16:15:36 +0000
+Subject: [PATCH] Runtime: skip partial units for whole block requests
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Only idle allocations of the same rounded length can serve a unit or longer take. Filter before first fit, preserving the order for smaller takes. Exercise both classes with synthetic handles and check reuse after the last block returns.
+
+Adapted from 8a0c327b (MapleDroid-Next #147) to the new pool.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 40 +++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..877f0d539f16352f1ec7e2071c0674f76e768ad4 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -907,10 +907,44 @@
+         self.len <= ALLOCATION_LEN
+     }
+ 
+-    /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+-    /// for a take of exactly its length.
++    /// A take of a whole unit or more needs an idle allocation of exactly its length.
++    /// Only smaller takes can use holes in a partially occupied unit.
+     fn serves(&self, len: u64) -> bool {
+-        !self.retiring && (self.unit() || self.len == len)
++        if self.retiring {
++            return false;
++        }
++        if len < ALLOCATION_LEN {
++            self.unit()
++        } else {
++            self.len == len && self.live == 0
++        }
++    }
++}
++
++/// A live unit still serves small takes, but a whole take skips its free ranges.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn whole_takes_skip_partial_units() {
++    for class in MemoryClass::ALL {
++        let pool = Pool::new(None, Counters::new(), 1, 16);
++        pool.stock_for_test(class, 2);
++        let take = |len| pool.land_for_test(class, len).expect("a take that lands");
++        let small = take(GRANULE);
++        let first = small.memory;
++        {
++            let mut state = pool.lock();
++            let unit = state.find(class, first).unwrap();
++            assert!(unit.serves(GRANULE));
++            assert!(!unit.serves(ALLOCATION_LEN));
++            assert!(!unit.serves(24_248_320));
++        }
++        let whole = take(ALLOCATION_LEN);
++        assert_ne!(whole.memory, first);
++        pool.give_back(small);
++        let again = take(ALLOCATION_LEN);
++        assert_eq!(again.memory, first);
++        pool.give_back(again);
++        pool.give_back(whole);
+     }
+ }
+ 
