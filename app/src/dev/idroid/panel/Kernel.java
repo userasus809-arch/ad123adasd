@@ -160,6 +160,17 @@ final class Kernel {
         boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
         boolean sileo = !safe && device == Device.PHONE
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        String macPanelSpec = null;
+        if (device == Device.MAC) {
+            // fwprep job (in GuestFiles.install) writes the macOS display override from
+            // mac-panel, so record this boot's geometry before it runs.
+            macPanelSpec = MacDesktop.panelSpec(Device.macPanelGeometry(c));
+            saveMacPanelSpec(c, macPanelSpec);
+            cmd.add("--panel");
+            cmd.add(macPanelSpec);
+            cmd.add("--touch-rotate");
+            cmd.add("0");
+        }
         GuestFiles.install(c, root, camera, sileo);
         sileo = sileo && SileoBootstrap.isInstalled(root);
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
@@ -168,7 +179,6 @@ final class Kernel {
         syncAppliedSerial(home, bootSerial);
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
-        String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
@@ -190,13 +200,6 @@ final class Kernel {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
-        } else if (device == Device.MAC) {
-            int[] geom = Device.macPanelGeometry(c);
-            macPanelSpec = MacDesktop.panelSpec(geom);
-            cmd.add("--panel");
-            cmd.add(macPanelSpec);
-            cmd.add("--touch-rotate");
-            cmd.add("0");
         }
         java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
