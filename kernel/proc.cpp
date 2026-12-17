@@ -1639,7 +1639,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::fd_gone(fd);
+        // The fork child has discarded pending-open reply slots and reset
+        // inherited fd users. File actions have not started competing users.
+        // Preserve cleanup even for an already-closed descriptor number.
+        if (!setexec) {
+          trap::net_fd_closed(fd);
+          close(fd);
+          continue;
+        }
+        kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         trap::close_guest_slot(fd);
       }
