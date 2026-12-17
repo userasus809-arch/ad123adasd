@@ -14,6 +14,7 @@
 #include <cstring>
 #include <string>
 
+#include "aks.h"
 #include "avc.h"
 #include "battery.h"
 #include "cpu_topo.h"
@@ -219,6 +220,13 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  // Load or persist the per-installation AppleKeyStore master key outside the canonical guest
+  // rootfs once before the first fork so every guest process shares the same key material.
+  // Keep aks.key alongside the Data volume when migrating an installation; legacy plaintext
+  // envelopes remain readable without authentication for pre-existing Data volumes.
+  if (!aks::init_master_key(path::root(), scratch)) {
+    logf("ikernel: cannot initialize AppleKeyStore master key beside %s (errno %d)", path::root(), errno);
+  }
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
