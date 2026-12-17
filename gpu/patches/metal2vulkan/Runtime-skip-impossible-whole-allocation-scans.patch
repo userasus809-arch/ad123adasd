@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 18:05:40 +0000
+Subject: [PATCH] Runtime: skip impossible whole allocation scans
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Check the class idle bytes under the existing lock in State::fit. The first lookup and the texture retry both need a wholly idle allocation for requests of one unit or more. Keep the ordinary search for small ranges and for exact fits after a return.
+
+Refs #5
+
+Port only the same-lock State::fit whole-request idle-byte guard and its test from Next #203. Omit the deletion of the separate unmerged #191 retry guard. Current Allocation::serves already makes whole requests require an equal-sized idle allocation in practice; smaller requests retain live-unit holes. Use a uniquely named test-only stock fixture helper.
+
+No local build or regression execution. Historical source evidence is
+reported separately; current-head checks are left to upstream CI.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 66 +++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..371388e8aaacba7da11f0d0dc65a5b110fed3193 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2313,6 +2313,37 @@
+         self.settle(&mut state, class);
+     }
+ 
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn stock_scan_guard_for_test(&self, class: MemoryClass, count: u64, len: u64) {
++        use ash::vk::Handle;
++        let mut state = self.lock();
++        for _ in 0..count {
++            let id = allocation_number(&mut state);
++            state.push(Allocation {
++                id,
++                class,
++                memory: vk::DeviceMemory::from_raw(id.0),
++                buffer: vk::Buffer::from_raw(id.0),
++                address: id.0 * len,
++                len: len,
++                mapping: None,
++                device_local: true,
++                spilled: false,
++                free: Ranges::new(len),
++                live: 0,
++                placed: 0,
++                texture: false,
++                idle_since: self.stamp(),
++                wait: Wait::Progress(0),
++                made: (0, 0),
++                retiring: false,
++                reused: false,
++                ahead: false,
++            });
++        }
++        self.settle(&mut state, class);
++    }
++
+     /// Makes block `id` of `len` bytes at a multiple of `align` at the start of an allocation of
+     /// its own, of [`ALLOCATION_LEN`] or `len` where that is longer, whose rest later takes share,
+     /// counted at `site`; the consumer maps the allocation first.
+@@ -2766,6 +2797,11 @@
+         texture: bool,
+     ) -> Option<(Carve, Option<Stamp>, bool, bool)> {
+         let index = class.index();
++        // A whole take needs an idle allocation of exactly len. Check the class
++        // total under this lock before walking any allocation's free ranges.
++        if len >= ALLOCATION_LEN && self.shares[index].idle < len {
++            return None;
++        }
+         let (allocation, base) = (self.allocations[index].iter_mut())
+             .filter(|allocation| allocation.serves(len))
+             .find_map(|allocation| {
+@@ -4737,3 +4773,33 @@
+         free_allocation(core, allocation);
+     }
+ }
++
++/// Idle bytes bound whole takes, but a small take can still use a live unit.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn whole_takes_need_enough_idle_bytes_in_their_class() {
++    const LONG: u64 = 24_248_320;
++    for class in MemoryClass::ALL {
++        let pool = Pool::new(None, Counters::new(), 1, 16);
++        pool.stock_for_test(class, 1);
++        pool.stock_scan_guard_for_test(class, 1, LONG);
++        let take = |len| pool.land_for_test(class, len);
++        let long = take(LONG).unwrap();
++        assert_eq!(pool.lock().shares[class.index()].idle, ALLOCATION_LEN);
++        assert!(take(LONG).is_none());
++        let first = take(GRANULE).unwrap();
++        assert_eq!(pool.lock().shares[class.index()].idle, 0);
++        assert!(take(ALLOCATION_LEN).is_none());
++        let second = take(GRANULE).unwrap();
++        assert_eq!(first.allocation, second.allocation);
++        pool.give_back(long);
++        let again = take(LONG).unwrap();
++        assert_eq!(again.allocation, long.allocation);
++        pool.give_back(second);
++        pool.give_back(first);
++        let unit = take(ALLOCATION_LEN).unwrap();
++        assert_eq!(unit.allocation, first.allocation);
++        pool.give_back(unit);
++        pool.give_back(again);
++    }
++}
