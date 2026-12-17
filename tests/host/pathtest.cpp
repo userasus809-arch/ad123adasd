@@ -319,6 +319,17 @@ int main() {
       unlink(p);
     }
 
+    // set_root runs before the boot selects its seal policy. A cached link
+    // from the previous root must not survive even with sealing off at reset.
+    at("/usr/lib/link", p);
+    unlink(p);
+    symlink("a", p);
+    darwin::g_macos_ssv = false;
+    path::set_root(root);
+    darwin::g_macos_ssv = true;
+    at("/usr/lib/a", want);
+    expect("/usr/lib/link", 0, want);
+
     // 3. Concurrent lookups and replacements across colliding hash slots (TSan-safe).
     auto fnv1a_test = [](const char* s, size_t n) {
       uint64_t h = 14695981039346656037ull;
