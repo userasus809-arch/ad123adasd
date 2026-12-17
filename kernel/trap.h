@@ -59,6 +59,15 @@ void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
+// Snapshot only in the single-threaded fork child after file actions.
+struct SpawnNetFds {
+  void snapshot();
+  bool contains(int fd) const { return unsigned(fd) < kLimit && (bits[fd >> 6] & (1ull << (fd & 63))); }
+
+ private:
+  static constexpr unsigned kLimit = 1024;
+  uint64_t bits[kLimit / 64];
+};
 bool net_is_internal_fd(int fd);
 bool icmp_poll_err_is_readable(int fd);
 ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, uint32_t offender_ip,

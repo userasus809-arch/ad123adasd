@@ -1637,10 +1637,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
+    trap::SpawnNetFds network;
+    if (!setexec) network.snapshot();
+    bool first = true;
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd) {
         if (setexec) kevent::fd_gone(fd);
-        trap::net_fd_closed(fd);
+        // A live route watch can change descriptors; snapshot then marks all slots.
+        if (setexec || first || network.contains(fd)) trap::net_fd_closed(fd);
+        first = false;
         trap::close_guest_slot(fd);
       }
   }

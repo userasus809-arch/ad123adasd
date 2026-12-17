@@ -3952,6 +3952,34 @@ ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, ui
 uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(gif); }
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
+void SpawnNetFds::snapshot() {
+  // wifi::after_fork(true) discarded event sockets before the file actions.
+  // A control's inert bit and peer record can survive independently of
+  // each other and of the host fd. Keep both sources, not just open fds.
+  for (size_t i = 0; i < std::size(bits); ++i)
+    bits[i] = g_inert_ctl[i].load(std::memory_order_relaxed);
+  auto mark = [&](int fd) {
+    if (unsigned(fd) < kLimit) bits[fd >> 6] |= 1ull << (fd & 63);
+  };
+  for (const auto& s : g_ctl_sockets) mark(s.fd);
+  // Current upstream also retains socket receive/ICMP metadata by fd.
+  if (g_has_meta.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> hold(g_meta_lock);
+    for (size_t fd = 0; fd < g_fd_meta.size(); ++fd)
+      if (g_fd_meta[fd]) mark(static_cast<int>(fd));
+  }
+  if (!g_has_necp) return;
+  std::lock_guard<std::mutex> lock(g_necp_lock);
+  // Spawn normally drops the route watch. If live, it can reopen on a
+  // different number during close, so retain the full sweep.
+  if (g_route_source >= 0) {
+    std::fill_n(bits, std::size(bits), UINT64_MAX);
+    return;
+  }
+  for (const auto& desc : g_necp)
+    for (const auto& f : desc.fds) mark(f.number);
+}
+
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
