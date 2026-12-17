@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Mon, 14 Dec 2026 15:08:31 +0000
+Subject: [PATCH] Runtime: reuse the vertex lowering for a bare fragment
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On a device without the attachment feedback loop, a render content
+reading an input attachment may need a second fragment for passes
+without inputs. On a record miss we lower the vertex twice: once
+for the original pipeline and again for this companion. Even with
+a cached translation the second lookup opens and decodes it again.
+
+In the same base-content creation, try the just-lowered vertex if
+the complete function compile key agrees after applying the runtime
+inputs. Keep deriving the companion's keys, lowering its fragment,
+linking both forms and reporting errors at the original calls. Do
+not retain a new entry, share devices or change the recorded path.
+
+Count lowerings in the existing fetch test while checking the same
+texels: one vertex and two fragments without the loop, two stages
+with it.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+iDroid: 1b014ca4ac303f57fe080f67fe794dfc68d5eda9 (FengQiuFQ/MapleDroid-Next#41)
+---
+ crates/metal2vulkan-runtime/src/render.rs     | 36 +++++++++++++++----
+ .../metal2vulkan-runtime/src/tests/fetch.rs   |  7 ++++
+ 2 files changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..0313cc4711043f27b86559922916d5c7994df9a8 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1505,6 +1505,7 @@ impl crate::Device {
+                                 &made_for,
+                                 (false, true),
+                                 &budget,
++                                None,
+                             )?;
+                             (lowered, None, lowerings, false)
+                         }
+@@ -1516,8 +1517,10 @@ impl crate::Device {
+                                 return Ok(bare);
+                             }
+                             let inputs = (false, false);
+-                            let (bare, made) =
+-                                lowered_content(core, descriptor, &made_for, inputs, &budget)?;
++                            let vertex = (own && !kept).then_some(&lowered.vertex);
++                            let (bare, made) = lowered_content(
++                                core, descriptor, &made_for, inputs, &budget, vertex,
++                            )?;
+                             (lowerings.bare, bared) = (made.fragment, true);
+                             Ok(bare)
+                         })?;
+@@ -2248,12 +2251,14 @@ impl Fixed {
+ /// `descriptor` with each `Function` stage lowered under `keys` through the cache directory
+ /// ([`lower`]), and the keys of the lowerings, which the content's record keeps
+ /// ([`cache::keep_record`]).
++/// For the no-inputs form, try the same content's vertex lowering before the directory.
+ fn lower_stages(
+     core: &Core,
+     descriptor: &RenderPipelineDescriptor,
+     keys: &RenderPipelineKeys,
+     budget: &Budget,
+     entries: &StageEntries,
++    prior: Option<&StageSource>,
+ ) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+     let mut lowered = descriptor.clone();
+     let mut lowerings = Lowerings {
+@@ -2265,8 +2270,16 @@ fn lower_stages(
+         (&descriptor.vertex, &keys.vertex_inputs)
+     {
+         let of = TranslatorCall::Render;
+-        let function = lower(core, function, inputs, budget, entries, of);
+-        let function = function.map_err(Error::translation)?;
++        // A bare fragment may need the vertex just lowered for this same content.
++        // Compare after applying the runtime inputs, not against keys.vertex.
++        let function = match prior {
++            Some(StageSource::Compiled(v))
++                if v.key() == &core.translator.function_compile_key(function, inputs) =>
++            {
++                v.clone()
++            }
++            _ => lower(core, function, inputs, budget, entries, of).map_err(Error::translation)?,
++        };
+         lowerings.vertex = Some(*function.key().digest());
+         lowered.vertex = StageSource::Compiled(function);
+     }
+@@ -2302,6 +2315,7 @@ fn lowered_content(
+     (arrays, words, aliases, chroma): &MadeFor,
+     (fold, inputs): (bool, bool),
+     budget: &Budget,
++    prior: Option<&StageSource>,
+ ) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+     let entries = &core.entries;
+     let mut variant = VariantKey::new();
+@@ -2350,7 +2364,7 @@ fn lowered_content(
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Fragment, chroma.planes[1]);
+         inputs.two_plane_handles = chroma.plane_handles;
+     }
+-    let lowered = lower_stages(core, descriptor, &keys, budget, entries);
++    let lowered = lower_stages(core, descriptor, &keys, budget, entries, prior);
+     core.note_entries();
+     lowered
+ }
+@@ -2831,8 +2845,16 @@ impl RenderCompiled {
+         let began = host_time();
+         let made = (|| {
+             let budget = Budget::standard();
+-            let lower =
+-                |inputs| lowered_content(core, descriptor, &self.content, (true, inputs), &budget);
++            let lower = |inputs| {
++                lowered_content(
++                    core,
++                    descriptor,
++                    &self.content,
++                    (true, inputs),
++                    &budget,
++                    None,
++                )
++            };
+             let (lowered, _) = lower(true)?;
+             RenderCompiled::of(core, &lowered, self.content.clone(), &budget, || {
+                 Ok(lower(false)?.0)
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index f0e7649ec69619dc6d0298732f05017e618cddbc..2bf8e08cb1bb9714f322a06c1e73a276b3c4568f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -899,7 +899,14 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
+             (device.grant_indices(IndexClass::Texture, 4096, DRAWS.len() as u32))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let looped = device.core().feedback_loop;
++            let before = device.counters().metrics().translations;
+             let state = state(name, &device, &d);
++            // Without the loop the fragment needs a second form, but the vertex does not.
++            assert_eq!(
++                device.counters().metrics().translations - before,
++                if looped { 2 } else { 3 },
++                "{name}: one vertex lowering across the fetch forms"
++            );
+             let queue = device.new_command_queue(4).expect("a queue");
+             let clear = ClearColor {
+                 red: 0.0,
