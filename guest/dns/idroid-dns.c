@@ -354,6 +354,62 @@ static int read_if_ipv4(int fd, const char* ifname, uint32_t* addr_be, uint32_t*
   return 1;
 }
 
+static int sys_sysctl_read(const int* name, unsigned int namelen, void* oldp, size_t* oldlenp) {
+  register uint64_t x0 __asm__("x0") = (uint64_t)name;
+  register uint64_t x1 __asm__("x1") = (uint64_t)namelen;
+  register uint64_t x2 __asm__("x2") = (uint64_t)oldp;
+  register uint64_t x3 __asm__("x3") = (uint64_t)oldlenp;
+  register uint64_t x4 __asm__("x4") = 0;
+  register uint64_t x5 __asm__("x5") = 0;
+  register uint64_t x16 __asm__("x16") = 202ULL;  // B_sysctl
+  __asm__ volatile(
+      "svc #0x80\n\t"
+      "b.cs 1f\n\t"
+      "mov x0, #0\n\t"
+      "b 2f\n\t"
+      "1:\n\t"
+      "mov x0, #-1\n\t"
+      "2:\n\t"
+      : "+r"(x0), "+r"(x1)
+      : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
+      : "memory", "cc");
+  return (int)(long)x0;
+}
+
+static int sys_necp_open(void) {
+  register uint64_t x0 __asm__("x0") = 0;
+  register uint64_t x16 __asm__("x16") = 501ULL;  // B_necp_open
+  __asm__ volatile(
+      "svc #0x80\n\t"
+      "b.cc 1f\n\t"
+      "mov x0, #-1\n\t"
+      "1:\n\t"
+      : "+r"(x0)
+      : "r"(x16)
+      : "memory", "cc");
+  return (int)(long)x0;
+}
+
+static long sys_necp_client_action(int fd, uint32_t action, uint8_t* client_id, size_t id_len,
+                                   uint8_t* buf, size_t buf_size) {
+  register uint64_t x0 __asm__("x0") = (uint64_t)(uint32_t)fd;
+  register uint64_t x1 __asm__("x1") = (uint64_t)action;
+  register uint64_t x2 __asm__("x2") = (uint64_t)client_id;
+  register uint64_t x3 __asm__("x3") = (uint64_t)id_len;
+  register uint64_t x4 __asm__("x4") = (uint64_t)buf;
+  register uint64_t x5 __asm__("x5") = (uint64_t)buf_size;
+  register uint64_t x16 __asm__("x16") = 502ULL;  // B_necp_client_action
+  __asm__ volatile(
+      "svc #0x80\n\t"
+      "b.cc 1f\n\t"
+      "mov x0, #-1\n\t"
+      "1:\n\t"
+      : "+r"(x0), "+r"(x1)
+      : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x16)
+      : "memory", "cc");
+  return (long)x0;
+}
+
 static int read_wan_lease(struct Lease* out, int* out_is_en1) {
   memset(out, 0, sizeof *out);
   *out_is_en1 = 0;
