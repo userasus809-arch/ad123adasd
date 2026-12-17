@@ -469,7 +469,78 @@ static void blocked_receiver_round_trip() {
   cleanup(pid);
 }
 
-int main() {
+// Keep the old bootstrap slot occupied across every lifecycle operation.
+static void bootstrap_slot_lifecycle() {
+  // A dead inherited bootstrap must never resolve to a recycled receiver.
+  {
+    constexpr int bootstrap = 4;
+    const int parent = ipc::current_task();
+    uint32_t old = ipc::port_allocate(1);
+    check(old && !ipc::special_port_set(parent, bootstrap, old), "install bootstrap");
+    int child = ipc::task_create_for_spawn(206, parent);
+    if (child < 0) fatal("msgtest: no bootstrap client");
+    // Place a recognisable free slot immediately before the old receiver
+    // in the FIFO. The allocation after that sentinel is the exact old slot.
+    uint32_t sentinel = ipc::semaphore_create(0);
+    uint64_t sentinel_key = ipc::kobject_key(sentinel, mig::Kobj::kSemaphore);
+    if (!sentinel_key || ipc::semaphore_destroy(sentinel)) fatal("msgtest: no recycle sentinel");
+    check(!ipc::port_destruct(old, 0, 0), "bootstrap receiver exits");
+    uint32_t name = 0;
+    check(!ipc::special_port_get(child, bootstrap, &name) && name == UINT32_MAX,
+          "inherited bootstrap is dead");
+
+    // Cycle semaphores until the sentinel reappears. Destroying it puts it
+    // behind the old receiver; keep the next normal receiver live throughout
+    // all lookup, spawn, replacement and teardown assertions below.
+    bool stayed_dead = true;
+    uint32_t fresh = 0;
+    for (int i = 0; i < 65536; ++i) {
+      uint32_t probe = ipc::semaphore_create(0);
+      uint64_t key = ipc::kobject_key(probe, mig::Kobj::kSemaphore);
+      if (!key) fatal("msgtest: no temporary semaphore key");
+      int err = ipc::special_port_get(child, bootstrap, &name);
+      stayed_dead &= !err && name == UINT32_MAX;
+      if (name && name != UINT32_MAX) ipc::port_deallocate(name);
+      const bool found = static_cast<uint32_t>(key) == static_cast<uint32_t>(sentinel_key);
+      if (ipc::semaphore_destroy(probe)) fatal("msgtest: release temporary semaphore");
+      if (found) {
+        fresh = ipc::port_allocate(1);
+        break;
+      }
+    }
+    if (!fresh) fatal("msgtest: bootstrap slot collision was not retained");
+    check(!ipc::special_port_get(child, bootstrap, &name) && name == UINT32_MAX,
+          "retained recycled receiver cannot reconnect the orphaned bootstrap");
+    check(stayed_dead, "slot reuse never reconnects an orphaned bootstrap client");
+    int late = ipc::task_create_for_spawn(207, parent);
+    if (late < 0) fatal("msgtest: no later bootstrap client");
+    check(!ipc::special_port_get(late, bootstrap, &name) && !name,
+          "spawn skips an expired bootstrap");
+    if (name && name != UINT32_MAX) ipc::port_deallocate(name);
+    ipc::task_destroy(late, 207);
+    auto has_send = [](uint32_t port) {
+      int32_t st[10]{};
+      uint32_t count = 10;
+      return !ipc::port_get_attributes(port, 2, reinterpret_cast<uint64_t>(st),
+                                       reinterpret_cast<uint64_t>(&count)) && st[6];
+    };
+    check(!ipc::special_port_set(parent, bootstrap, fresh) && has_send(fresh),
+          "explicit bootstrap replacement holds a send right");
+    ipc::task_destroy(child, 206);
+    check(has_send(fresh), "old client exit leaves the replacement intact");
+    check(!ipc::special_port_set(parent, bootstrap, 0) && !has_send(fresh),
+          "only the current holder releases the replacement");
+    ipc::port_destruct(fresh, 0, 0);
+  }
+}
+
+int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--bootstrap-lifecycle-only")) {
+    shm::init();
+    ipc::init(static_cast<int32_t>(getpid()));
+    bootstrap_slot_lifecycle();
+    return failures ? 1 : 0;
+  }
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
   blocked_receiver_wakes();
@@ -2538,6 +2609,8 @@ int main() {
     ipc::become_task(me);
     ipc::task_destroy(broker, bpid);
   }
+
+  bootstrap_slot_lifecycle();
 
   if (failures) {
     fprintf(stderr, "msgtest: %d failed\n", failures);
