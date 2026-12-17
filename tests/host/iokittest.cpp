@@ -993,6 +993,10 @@ static void test_match_during_replacement() {
   putCStr(filter, "<dict><key>Product</key><string>Mouse A</string></dict>");
   expect("find mouse A", ask_port(2873, mig::Kobj::kIoMain, 0, filter) != ~0ull, 1);
   const uint64_t first = ipc::g_last_io_object >> 32;
+  // Mouse B is in before the lookups start: each lookup that finds mouse A found one the
+  // replacing thread brought back, so none can count without a replacement.
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &kMouseB, .source = 3});
+  expect("mouse A gone before the replacements", ask_port(2873, mig::Kobj::kIoMain, 0, filter) == ~0ull, 1);
   g_replacing = true;
   pthread_t t;
   if (pthread_create(&t, nullptr, replace_mice, nullptr)) {
