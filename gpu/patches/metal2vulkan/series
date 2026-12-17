@@ -7,6 +7,7 @@ BGR10_XR-blends-through-its-first-output-s-alpha-whe.patch
 An-extended-range-colour-the-pass-does-not-load-clea.patch
 RGB10A8_2P_XR10-s-alpha-plane-is-fetched-through-an-.patch
 The-pipeline-cache-is-written-where-it-grew-by-a-qua.patch
+Runtime-checkpoint-a-small-warm-pipeline-burst-at-id.patch
 Without-rasterization-order-a-draw-that-fetches-in-p.patch
 BGR10_XR-blends-through-its-first-output-s-alpha-in-.patch
 The-two-subpass-own-inputs-form-is-Qualcomm-s-driver.patch
