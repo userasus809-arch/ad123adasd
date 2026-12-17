@@ -288,9 +288,15 @@ struct IpcHold {
     g_gone_handles = &handles;
   }
   ~IpcHold() {
-    shm::QuiesceGuard deferred;
     g_wakes = nullptr;
     g_gone_handles = nullptr;
+    // The lock itself covers quiescence through unlock. Extend it only
+    // when a wake or handle release still has to run after that point.
+    if (!batch.n && !handles.n && handles.extra.empty()) {
+      g->lock.unlock();
+      return;
+    }
+    shm::QuiesceGuard deferred;
     g->lock.unlock();
     batch.flush();
     handles.flush();

@@ -90,7 +90,10 @@ void collect() {}
 void port_gone(uint64_t) {}
 }
 namespace iosurface {
-void port_gone(uint32_t) {}
+static int released[17];
+void port_gone(uint32_t id) {
+  if (id < 17) ++released[id];
+}
 }
 namespace mig {
 bool parse(Request&) { return false; }
@@ -475,6 +478,23 @@ int main() {
   blocked_receiver_wakes();
   blocked_receiver_round_trip();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
+
+  // Empty post-unlock batches on both sides of a handle-only batch. Cross
+  // the inline limit so the last release also goes through the overflow list.
+  {
+    uint32_t p = ipc::port_allocate(1);
+    check(p && !ipc::port_destruct(p, 0, 0) && !ipc::port_is_receive(p), "destruct idle receive right");
+    const int self = ipc::current_task();
+    const int child = ipc::task_create_for_spawn(204, self);
+    if (child < 0) fatal("msgtest: no task for deferred releases");
+    ipc::become_task(child);
+    for (uint32_t i = 0; i < 17; ++i) ipc::kobject_port(mig::Kobj::kIoSurface, i);
+    ipc::become_task(self);
+    ipc::task_destroy(child, 204);
+    bool once = true;
+    for (int n : iosurface::released) once &= n == 1;
+    check(once && ipc::port_is_receive(port), "handle-only teardown releases each surface once");
+  }
 
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
   check(virt.deallocate == 1, "virtual copy: receiver deallocates");
