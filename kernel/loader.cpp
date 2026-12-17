@@ -489,17 +489,16 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
   std::sort(patches.begin(), patches.end());
   uint8_t page_buf[vm::kPage];
   for (size_t i = 0; i < patches.size();) {
-    uint64_t page = vm::round_down(patches[i].first);
-    memcpy(page_buf, reinterpret_cast<const void*>(page), vm::kPage);
-    size_t j = i;
-    while (j < patches.size() && vm::round_down(patches[j].first) == page) {
-      uint64_t off = patches[j].first - page;
-      memcpy(page_buf + off, &patches[j].second, 4);
-      ++j;
-    }
-    if (!vm::write_code(page, page_buf, vm::kPage))
+    const uint64_t first = patches[i].first;
+    const uint64_t page = vm::round_down(first);
+    size_t j = i + 1;
+    while (j < patches.size() && vm::round_down(patches[j].first) == page) ++j;
+    // Keep one write per guest page without dirtying smaller host pages on either side.
+    const size_t len = patches[j - 1].first - first + sizeof(uint32_t);
+    memcpy(page_buf, reinterpret_cast<const void*>(first), len);
+    for (; i < j; ++i) memcpy(page_buf + (patches[i].first - first), &patches[i].second, 4);
+    if (!vm::write_code(first, page_buf, len))
       fatal("fast-svc patch page %#llx: %s", (unsigned long long)page, strerror(errno));
-    i = j;
   }
 }
 
