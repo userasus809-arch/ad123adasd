@@ -956,15 +956,33 @@ static void* use_services(void* arg) {
 // Two mice that keep replacing each other in slot 1 while another thread looks one of them up by
 // its name: each lookup must answer with that mouse's own attachment, never with the one that
 // replaced it after its properties matched. One replacement moves the generation by one, so
-// "Mouse A" only ever has generations of one parity.
-static constexpr int kReplacements = 20000;
+// "Mouse A" only ever has generations of one parity. The replacements start once the lookups
+// have. After each arrival of mouse A they wait for a lookup to find it and for the next one to
+// begin, then replace it a little later each round, so the replacements land all along that
+// lookup's scan. Each wait is bounded, and the rounds go on until the lookups have found mouse A
+// often enough (or a bound is reached), whatever the threads' scheduling.
+static constexpr int kMaxReplacements = 40000, kWantFound = 1000;
 static const hostlink::DeviceInfo kMouseA{123, 458, 1, "6f0d4c2e-9a51-4b7e-8c3d-1e2f3a4b5c6d", "Mouse A"};
 static const hostlink::DeviceInfo kMouseB{123, 459, 1, "0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d", "Mouse B"};
-static std::atomic<bool> g_replacing{false};
+static std::atomic<bool> g_looking{false}, g_replacing{false};
+static std::atomic<int> g_found_a{0}, g_lookups{0};
 static void* replace_mice(void*) {
-  for (int i = 0; i < kReplacements; ++i)
+  using Clock = std::chrono::steady_clock;
+  auto wait = [](std::atomic<int>& counter, int seen, std::chrono::microseconds bound) {
+    const auto until = Clock::now() + bound;
+    while (counter == seen && Clock::now() < until) {}
+  };
+  while (!g_looking) {}
+  for (int i = 0; i < kMaxReplacements && g_found_a < kWantFound; ++i) {
+    const bool a = i & 1;
     hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1,
-                             .device = i & 1 ? &kMouseA : &kMouseB, .source = 3});
+                             .device = a ? &kMouseA : &kMouseB, .source = 3});
+    if (!a) continue;
+    wait(g_found_a, g_found_a.load(), std::chrono::milliseconds(2));
+    wait(g_lookups, g_lookups.load(), std::chrono::milliseconds(2));
+    const auto until = Clock::now() + std::chrono::microseconds((i / 2) % 64 * 4);
+    while (Clock::now() < until) {}
+  }
   g_replacing = false;
   return nullptr;
 }
@@ -977,15 +995,20 @@ static void test_match_during_replacement() {
   const uint64_t first = ipc::g_last_io_object >> 32;
   g_replacing = true;
   pthread_t t;
-  pthread_create(&t, nullptr, replace_mice, nullptr);
-  int found = 0, wrong = 0;
+  if (pthread_create(&t, nullptr, replace_mice, nullptr)) {
+    expect("start the replacing thread", 0, 1);
+    return;
+  }
+  int wrong = 0;
+  g_looking = true;
   while (g_replacing) {
+    ++g_lookups;
     if (ask_port(2873, mig::Kobj::kIoMain, 0, filter) == ~0ull) continue;  // mouse B is in
-    ++found;
+    ++g_found_a;
     if (((ipc::g_last_io_object >> 32) - first) & 1) ++wrong;
   }
   pthread_join(t, nullptr);
-  expect("lookups during replacement found mouse A", found > 0, 1);
+  expect("lookups during replacement found mouse A", g_found_a >= kWantFound, 1);
   expect("lookups during replacement name mouse A's own attachment", wrong, 0);
 }
 
