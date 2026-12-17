@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 08:53:25 +0000
+Subject: [PATCH] Runtime: measure and select oldest idle allocations without
+ sorting
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Use the existing eligibility and reserve rule as an iterator. The age gauge
+needs its minimum time, and retirement needs the oldest stamp. Sort only
+when minimum stamps tie and the old unstable sort determines the identity.
+Preserve the current quiet/held-class reserve behavior and every cap,
+retirement priority, wait and expiry rule.
+
+Original-source: FengQiuFQ/MapleDroid-Next#133 #137 #210
+Combine #133/#137 oldest-idle metrics with #210 oldest-victim selection so both use one aging iterator. Preserve current main's quiet-class reserve condition. The tie regression uses the existing 31-unit synthetic fixture rather than duplicating #168's size-aware stock helper. No budget or retirement rule change.
+
+No local build or regression execution. Historical source evidence is
+reported separately; current-head checks are left to upstream CI.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs     | 78 +++++++++++++++----
+ .../metal2vulkan-runtime/src/tests/memory.rs  |  9 +++
+ 2 files changed, 72 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..f2b1cdcb80bf91535feb7724dc38c0fab421e7c3 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2468,7 +2468,7 @@
+     fn age(&self, state: &State) {
+         for class in MemoryClass::ALL {
+             let (weighed, reserve) = state.aging(class, false);
+-            let oldest = weighed.first().map_or(0, |&(since, _)| since.at);
++            let oldest = weighed.map(|(since, _)| since.at).min().unwrap_or(0);
+             let shared = class == MemoryClass::Shared;
+             (self.counters).idle_since(shared, oldest);
+             (self.counters).reserve_bytes(shared, reserve);
+@@ -2487,18 +2487,38 @@
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+             return Rule::Free(retiring.memory, Cause::Spilled);
+         }
+-        let Some(&(since, memory)) = state.aging(class, pass == Pass::Quiet).0.first() else {
++        let quiet = pass == Pass::Quiet;
++        let (mut aging, _) = state.aging(class, quiet);
++        let Some((mut since, mut memory)) = aging.next() else {
+             return Rule::Keep;
+         };
+-        match pass {
+-            Pass::Short => Rule::Free(memory, Cause::Short),
+-            Pass::Quiet => Rule::Free(memory, Cause::Quiet),
++        let mut tied = false;
++        for (stamp, candidate) in aging {
++            if (stamp.at, stamp.events) < (since.at, since.events) {
++                since = stamp;
++                memory = candidate;
++                tied = false;
++            } else if stamp == since {
++                tied = true;
++            }
++        }
++        let cause = match pass {
++            Pass::Short => Cause::Short,
++            Pass::Quiet => Cause::Quiet,
+             Pass::At(now) => match (state.over_bound(class), idle_due(since, now)) {
+-                (Some(long), _) => Rule::Free(long, Cause::OverBound),
+-                (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
+-                (None, due) => Rule::KeepUntil(Wake::of(due)),
++                (Some(long), _) => return Rule::Free(long, Cause::OverBound),
++                (None, Due::Now) => Cause::PassedOver,
++                (None, due) => return Rule::KeepUntil(Wake::of(due)),
+             },
++        };
++        if tied {
++            // The old unstable sort may select any tied minimum. Replay it on
++            // the same input only when the identity of that minimum matters.
++            let mut weighed: Vec<_> = state.aging(class, quiet).0.collect();
++            weighed.sort_unstable_by_key(|&(stamp, _)| (stamp.at, stamp.events));
++            memory = weighed[0].1;
+         }
++        Rule::Free(memory, cause)
+     }
+ 
+     /// Takes back a block taken with [`take`](Self::take): its bytes are a free range of its
+@@ -2788,7 +2808,7 @@
+     }
+ 
+     /// The class's idle allocations the idle rule weighs, as when each became idle and its memory,
+-    /// the oldest first, and the bytes of its reserve. The last idle unit allocation, of
++    /// in allocation order, and the bytes of its reserve. The last idle unit allocation, of
+     /// [`ALLOCATION_LEN`], in the order the allocations were made is the reserve, the class's
+     /// wholly free unit ([`whole`](Self::whole)): while the device is in use the rule neither
+     /// weighs nor frees it. Takes land in the first allocation with room, so the last is the one
+@@ -2798,18 +2818,22 @@
+     /// the device's life. Where `quiet`, the device is quiet ([`QUIET_NANOS`]): a class that holds
+     /// a block keeps its reserve, so the take that ends the quiet lands in memory made ahead, and
+     /// a class that holds none has no reserve, and the rule weighs every idle allocation of it.
+-    fn aging(&self, class: MemoryClass, quiet: bool) -> (Vec<(Stamp, vk::DeviceMemory)>, u64) {
++    fn aging(
++        &self,
++        class: MemoryClass,
++        quiet: bool,
++    ) -> (impl Iterator<Item = (Stamp, vk::DeviceMemory)> + '_, u64) {
+         let index = class.index();
+         let idle = (self.allocations[index].iter())
+             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
+         let in_use = self.shares[index].in_use > 0;
+         let reserve =
+             (idle.clone().rfind(|allocation| allocation.unit())).filter(|_| !quiet || in_use);
+-        let mut weighed: Vec<(Stamp, vk::DeviceMemory)> = idle
+-            .filter(|allocation| reserve.is_none_or(|reserve| reserve.memory != allocation.memory))
+-            .map(|allocation| (allocation.idle_since, allocation.memory))
+-            .collect();
+-        weighed.sort_unstable_by_key(|&(since, _)| (since.at, since.events));
++        let weighed = idle
++            .filter(move |allocation| {
++                reserve.is_none_or(|reserve| reserve.memory != allocation.memory)
++            })
++            .map(|allocation| (allocation.idle_since, allocation.memory));
+         (weighed, reserve.map_or(0, |reserve| reserve.len))
+     }
+ 
+@@ -4737,3 +4761,27 @@
+         free_allocation(core, allocation);
+     }
+ }
++
++/// Pressure and quiet passes must pick the same allocation as the original
++/// ordering, even when only the event count differs or both fields tie.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn idle_selection_preserves_stamp_ties_and_reserve() {
++    let class = MemoryClass::Private;
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    pool.stock_for_test(class, 31);
++    let mut state = pool.lock();
++    for tied in [false, true] {
++        for (i, allocation) in state.allocations[class.index()].iter_mut().enumerate() {
++            allocation.idle_since = Stamp {
++                at: (30 - i) as u64 % 5,
++                events: if tied { 0 } else { (30 - i) as u64 },
++            };
++        }
++        for pass in [Pass::Short, Pass::Quiet] {
++            let mut old: Vec<_> = state.aging(class, pass == Pass::Quiet).0.collect();
++            old.sort_unstable_by_key(|&(stamp, _)| (stamp.at, stamp.events));
++            assert!(matches!(pool.rule(&state, class, pass), Rule::Free(id, _) if id == old[0].1));
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
+index 614139a8dee8bb569b4e7149219d743140c0820a..2725c01f486f46eea18792e69ccfd88b7f88e788 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -1997,6 +1997,15 @@
+             for class in CLASSES {
+                 assert_eq!(whole(class), 4, "{name}: {class:?}: four wholly free units");
+             }
++            // Main publishes age gauges on the maker, not in give_back.
++            core.pool.await_pass();
++            // Both classes returned their three units at the held time. The older
++            // reserve in each class must not contribute to the age gauge.
++            let before = crate::host_time() - clock.at();
++            let gauges = counters.gauges();
++            let after = crate::host_time() - clock.at();
++            assert_eq!(gauges.shared_idle_age_nanos, gauges.private_idle_age_nanos);
++            assert!((before..=after).contains(&gauges.private_idle_age_nanos));
+             clock.advance(IDLE_AGE_NANOS);
+             pass_events(&device, IDLE_EVENTS);
+             wait_until("six idle allocations freed", || {
