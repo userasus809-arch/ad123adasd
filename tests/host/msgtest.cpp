@@ -73,10 +73,14 @@ int deallocate(uint64_t addr, uint64_t size) {
 namespace proc {
 Cred g_cred{};
 Cred& cred() { return g_cred; }
-int32_t asid() { return 100000; }
+int32_t asid() { return g_cred.euid ? 100011 : 100000; }
 }  // namespace proc
 namespace trap {
-int32_t audit_auid_of(int32_t) { return -1; }
+std::atomic<unsigned> queries{0};
+int32_t audit_auid_of(int32_t asid) {
+  ++queries;
+  return asid == 100011 ? 71 : -1;
+}
 }  // namespace trap
 namespace gpu {
 void event_port_gone(uint64_t) {}
@@ -469,6 +473,44 @@ static void blocked_receiver_round_trip() {
   cleanup(pid);
 }
 
+// Synthetic messages only. The first case is exactly the HID wake header.
+static void sender_test(uint32_t port) {
+  const auto saved = proc::g_cred;
+  proc::g_cred = {41, 42, 0, 51, 52, 0};
+  const int32_t kernel_token[8] = {-1, 0, 0, 0, 0, 0, 100000, 1};
+  const int32_t task_token[8] = {71, 42, 52, 41, 51, getpid(), 100011, 1};
+  for (int n = 0; n < 4; ++n) {
+    const bool task = n & 1;
+    const uint32_t size = n < 2 ? 24 : 32;
+    uint32_t msg[] = {20, size, port, 0, 0, n < 2 ? 0u : 5u, 123, 456};
+    const auto prior = trap::queries.load();
+    uint64_t result;
+    if (task) {
+      trap::Ctx ctx{};
+      ipc::MsgArgs a{};
+      a.options = 1;
+      a.bits = msg[0];
+      a.send_size = size;
+      a.remote = port;
+      a.id = msg[5];
+      a.buf = reinterpret_cast<uint64_t>(msg);
+      result = ipc::mach_msg(ctx, a);
+    } else {
+      result = ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(msg), size);
+    }
+    check(!result, "sender: send");
+    check(trap::queries.load() - prior == (task ? 1u : 0u), task ? "task queries session" : "no kernel lookup");
+    uint32_t out[32] = {}, got = 0;
+    result = ipc::receive_into(port, 3ull << 24, reinterpret_cast<uint64_t>(out), sizeof out, &got);
+    check(!result && got == size && out[1] == size && out[3] == port && out[5] == msg[5] &&
+          !memcmp(out + 6, msg + 6, size - 24), "sender: header and body");
+    check(out[size / 4 + 1] == 52 &&
+          !memcmp(out + size / 4 + 5, task ? task_token : kernel_token, sizeof kernel_token),
+          task ? "task audit trailer" : "kernel audit trailer");
+  }
+  proc::g_cred = saved;
+}
+
 int main() {
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
@@ -476,6 +518,7 @@ int main() {
   blocked_receiver_round_trip();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
 
+  sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
   check(virt.deallocate == 1, "virtual copy: receiver deallocates");
 
