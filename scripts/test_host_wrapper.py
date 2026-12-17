@@ -39,6 +39,7 @@ EXPECTED_HOST_ORDER = [
     "signtest",
     "semtest",
     "codesigntest",
+    "knownfiletest",
     "sysctltest",
     "framehinttest",
     "frametracetest",

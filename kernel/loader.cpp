@@ -680,8 +680,14 @@ int g_nknown;
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {
-    g_known[g_nknown] = {dev, ino, {}};
-    snprintf(g_known[g_nknown].path, sizeof g_known[0].path, "%s", guest_path);
+    // Exec restarts at slot zero. Keep identical inherited records shared
+    // and write only the new C string when a path changes.
+    KnownFile& file = g_known[g_nknown];
+    if (file.dev != dev || file.ino != ino || strcmp(file.path, guest_path) != 0) {
+      file.dev = dev;
+      file.ino = ino;
+      snprintf(file.path, sizeof file.path, "%s", guest_path);
+    }
     ++g_nknown;
   }
 }

@@ -57,6 +57,7 @@ HOST_TESTS="
   signtest
   semtest
   codesigntest
+  knownfiletest
   sysctltest
   framehinttest
   frametracetest
@@ -186,6 +187,7 @@ if [ -x "$CXX" ]; then
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
+  link_test knownfiletest tests/host/knownfiletest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
   link_test frametracetest tests/host/frametracetest.cpp
@@ -298,6 +300,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/codesigntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/codesigntest.cpp -o build/host/codesigntest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/knownfiletest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/knownfiletest.cpp -o build/host/knownfiletest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sysctltest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
