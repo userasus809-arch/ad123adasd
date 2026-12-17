@@ -701,6 +701,7 @@ public final class MainActivity extends Activity {
     /** Opt-in: normal AudioTrack path so system audio effects (Dolby, spatial) apply. */
     static final String AUDIO_EFFECTS = "audio-effects";
     private boolean resumed;
+    private final WindowBrightness.Ambient ambient = new WindowBrightness.Ambient();
 
     static boolean hasPip(android.content.Context c) {
         return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
@@ -784,6 +785,7 @@ public final class MainActivity extends Activity {
         super.onPictureInPictureModeChanged(small, config);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
+        applyPanelBrightness();
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
@@ -822,9 +824,18 @@ public final class MainActivity extends Activity {
         if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
-    private void applyPanelBrightness() {
-        if (panel != null) panel.applyBrightness(this);
-        else WindowBrightness.apply(this);
+    void applyPanelBrightness() {
+        if (!resumed || !hasWindowFocus() || isInPictureInPictureMode()) {
+            ambient.stop();
+            WindowBrightness.release(this);
+        } else if (WindowBrightness.ambientEnabled(this)) {
+            // Preserve the selected ambient owner; guest packets must not overwrite it.
+            ambient.start(this);
+        } else {
+            ambient.stop();
+            if (panel != null) panel.applyBrightness(this);
+            else WindowBrightness.apply(this);
+        }
     }
 
     /**
@@ -875,6 +886,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        applyPanelBrightness();
         returnKey.cancel();
         volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
@@ -903,10 +915,10 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         View decor = getWindow().peekDecorView();
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
+        applyPanelBrightness();
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
-            applyPanelBrightness();
             if (pendingQuickActions) {
                 pendingQuickActions = false;
                 quickActions.show();

@@ -191,7 +191,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (guestBrightnessBoot == boot) return;
             guestBrightnessBoot = boot;
             guestBrightness = -1;
-            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+            if (getContext() instanceof MainActivity) ((MainActivity) getContext()).applyPanelBrightness();
+            else if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
         });
     }
 
@@ -1653,7 +1654,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             guestBrightnessBoot = boot;
             guestBrightness = percent;
-            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+            if (getContext() instanceof MainActivity) ((MainActivity) getContext()).applyPanelBrightness();
+            else if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
         });
     }
 

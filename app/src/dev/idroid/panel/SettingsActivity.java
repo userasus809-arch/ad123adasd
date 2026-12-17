@@ -1407,6 +1407,12 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+        android.content.SharedPreferences ambientPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+        ui.switchRow(g, getString(R.string.panel_ambient), getString(R.string.panel_ambient_detail),
+                ambientPrefs.getBoolean(WindowBrightness.AMBIENT, false), (button, checked) -> {
+                    ambientPrefs.edit().putBoolean(WindowBrightness.AMBIENT, checked).apply();
+                    MainActivity.refreshBrightnessFromPrefs();
+                });
         if (current == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
