@@ -23,6 +23,7 @@ EXPECTED_HOST_ORDER = [
     "procsignaltest",
     "waittest",
     "socktest",
+    "netiftest",
     "stattest",
     "xattrtest",
     "pkgspawntest",

@@ -34,6 +34,7 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/path.h"
+#include "../../kernel/network_route.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/trap.h"
@@ -311,13 +312,16 @@ static void loopback_handoff() {
 
 // Publish the same rename as Android's NetworkLink. Stand in for epoll_main
 // by dispatching the actual inotify event; no guest NECP call is involved.
-static bool publish_route(bool up, uint32_t addr = 0x0a000001) {
+static bool publish_route(bool up, uint32_t addr = 0x0a000001, uint32_t flags = 1, uint32_t gateway = 0) {
   std::string file = test_root + "/../network-v4";
   std::string tmp = file + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return false;
+  const uint32_t entry[] = {htonl(addr), htonl(0xffffff00), htonl(gateway), htonl(flags)};
+  bool written = !up || write(fd, entry, sizeof entry) == sizeof entry;
   close(fd);
-  route_addr = up ? addr : 0;
+  if (!written) return false;
+  route_addr = up ? htonl(addr) : 0;
   if (rename(tmp.c_str(), file.c_str())) return false;
   if (route_source < 0) return true;  // initial publication
   if (!readable(route_source, 1000)) return false;
@@ -333,27 +337,64 @@ static void necp_monitor() {
   if (!mkdtemp(dir)) { check("NECP temporary directory", false); return; }
   test_root = std::string(dir) + "/root";
   check("NECP offline network", mkdir(test_root.c_str(), 0700) == 0 && publish_route(false));
+  // F_GETLK must see a lock owned by another process, as with the Android panel.
+  int ready[2], stop[2];
+  if (pipe(ready) || pipe(stop)) abort();
+  pid_t publisher = fork();
+  if (publisher < 0) abort();
+  if (!publisher) {
+    close(ready[0]);
+    close(stop[1]);
+    int fd = open((std::string(dir) + "/network-dns.lock").c_str(), O_CREAT | O_RDWR, 0600);
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    char ok = fd >= 0 && fcntl(fd, F_SETLK, &lock) == 0;
+    if (write(ready[1], &ok, 1) != 1) _exit(1);
+    close(ready[1]);
+    char done;
+    (void)read(stop[0], &done, 1);
+    _exit(ok ? 0 : 1);
+  }
+  close(ready[1]);
+  close(stop[0]);
+  char locked = 0;
+  check("NECP publisher owns the route lock", read(ready[0], &locked, 1) == 1 && locked);
+  close(ready[0]);
   const uint8_t params[] = {250, 4, 0, 0, 0, 0, 0, 0, 0};
   memcpy(gmem + kData, params, sizeof params);
   auto add = [](int fd) {
     return !call(B_necp_client_action, {uint64_t(fd), 1, G(kAddr), 16, G(kData), 9}).err;
   };
-  auto consume = [](int fd, bool up) {
+  auto consume = [](int fd, bool up, uint32_t* generation = nullptr) {
     // COPY_UPDATED_RESULT, wildcard. The first TLV holds the path flags.
     memset(gmem + kPeer, 0, 16);
     auto result = call(B_necp_client_action, {uint64_t(fd), 16, G(kPeer), 16, G(2048), 256});
     uint32_t flags = 0;
     memcpy(&flags, gmem + 2053, 4);
+    if (generation) {
+      if (result.v0 < 13 || gmem[2048 + result.v0 - 13] != 8) return false;
+      memcpy(generation, gmem + 2048 + result.v0 - 8, 4);
+    }
     // SATISFIED with IS_GLOBAL_INTERNET: a default route, not a local-only path.
     return !result.err && result.v0 >= 9 && gmem[2048] == 7 &&
            !!(flags & 0x20) == up && !!(flags & 0x100000) == up;
+  };
+  auto details = [](int fd, uint32_t type, uint32_t flags, uint32_t generation = 0) {
+    *P<uint32_t>(kPeer) = 4;
+    auto result = call(B_necp_client_action, {uint64_t(fd), 9, G(kPeer), 4, G(2048), 48});
+    return !result.err && !memcmp(gmem + 2048, "en0", 4) && *P<uint32_t>(2048 + 24) == 4 &&
+           *P<uint32_t>(2048 + 32) == type && *P<uint32_t>(2048 + 40) == flags &&
+           (!generation || *P<uint32_t>(2048 + 28) == generation);
   };
   auto a = call(B_necp_open, {}), b = call(B_necp_open, {});
   int first = int(a.v0), second = int(b.v0);
   check("NECP clients on two descriptors", !a.err && !b.err && add(first) && add(first) && add(second));
   check("NECP initial results drained", consume(first, false) && readable(first) &&
         consume(first, false) && consume(second, false) && !readable(first) && !readable(second));
+  check("NECP offline en0 has no routed or DNS flags", details(first, 0, 0));
   check("NECP idle monitors wake on reconnect", publish_route(true) && readable(first) && readable(second));
+  check("NECP legacy record has a route but no transport", details(first, 0, 0x1400));
   check("NECP all clients get the new route", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
@@ -361,6 +402,41 @@ static void necp_monitor() {
         publish_route(true, 0x0a000002) && readable(first) && readable(second));
   check("NECP all clients get the route's new source", consume(first, true) && readable(first) &&
         consume(first, true) && consume(second, true) && !readable(first) && !readable(second));
+  // Keep the live source fixed throughout. The default bit is independent of
+  // the transport, metering and host interface index in NetworkLink's last word.
+  constexpr uint32_t ip = 0x0a000002, wifi = 0x0727, mobile = 0x076d;
+  auto change = [&](uint32_t flags, bool up, uint32_t gateway = 0, uint32_t* generation = nullptr) {
+    return publish_route(true, ip, flags, gateway) && readable(first) && readable(second) &&
+           consume(first, up, generation) && consume(first, up) && consume(second, up) &&
+           !readable(first) && !readable(second);
+  };
+  uint32_t before = 0, after = 0;
+  check("route medium follows Wi-Fi bridge when transport is unknown", trap::network_route().media(true) == 0x80);
+  check("NECP Wi-Fi default", change(wifi, true, 0, &before) && before && details(first, 3, 0x1400, before));
+  check("NECP metered cellular replaces Wi-Fi at the same address and index",
+        change(mobile, true, 0, &after) && after && after != before && details(first, 5, 0x1401, after));
+  check("NECP repeat mobile snapshot stays quiet", publish_route(true, ip, mobile) &&
+        !readable(first) && !readable(second));
+  check("NECP cost alone changes", change(0x072d, true) && details(first, 5, 0x1400));
+  check("NECP host index alone changes", change(0x082d, true));
+  check("NECP nondefault publication keeps effective route reachability",
+        change(0x082c, true) && details(first, 5, 0x1400));
+  // The selected VPN can cover the probe while excluding reserved destinations.
+  // Its real publisher replay emits 0x0864 (known/metered VPN, no full default).
+  check("NECP selected VPN with route exclusions stays satisfied",
+        change(0x0864, true) && details(first, 0, 0x1401));
+  // 0x0825 is the real publisher's four-/2 VPN replay result, including default.
+  check("NECP four-prefix VPN remains satisfied", change(0x0825, true) && details(first, 0, 0x1400));
+  check("NECP VPN does not imply Wi-Fi or cellular", change(0x0805, true) && details(first, 0, 0x1400));
+  check("NECP Ethernet path", change(0x0815, true) && details(first, 2, 0x1400));
+  check("NECP return to Wi-Fi", change(wifi, true, 0x0a000001) && details(first, 3, 0x1400));
+  check("NECP next hop alone changes", change(wifi, true, 0x0a000003));
+  check("NECP metered Wi-Fi", change(0x0767, true, 0x0a000003) && details(first, 3, 0x1401));
+
+  check("known cellular separates Wi-Fi control from the data medium",
+        change(mobile, true) && trap::network_route().media(true) == 0x20);
+  check("Wi-Fi restores its data medium", change(wifi, true) && trap::network_route().media(true) == 0x80);
+  check("route returns to the legacy snapshot", change(1, true));
   int alias = dup(first);
   if (alias >= 0) trap::necp_duplicated(first, alias);
   // A brief route loss stays up within the 15-second grace period, recovers quietly,
@@ -369,7 +445,7 @@ static void necp_monitor() {
   mock_time += 5 * commpage::kFrequency;
   trap::necp_route_tick();
   check("NECP transient route loss stays up", !readable(first) && !readable(second));
-  route_addr = 0x0a000002;
+  route_addr = htonl(0x0a000002);
   mock_time += 2 * commpage::kFrequency;
   trap::necp_route_tick();
   check("NECP transient route recovery stays quiet", !readable(first) && !readable(second));
@@ -403,6 +479,10 @@ static void necp_monitor() {
   close(second);
   close(replacement);
   check("NECP last close removes watch", fcntl(route_source, F_GETFD) == -1 && errno == EBADF);
+  close(stop[1]);
+  int publisher_status = 0;
+  check("NECP publisher exits", waitpid(publisher, &publisher_status, 0) == publisher && publisher_status == 0);
+  unlink((std::string(dir) + "/network-dns.lock").c_str());
   unlink((std::string(dir) + "/network-v4").c_str());
   rmdir(test_root.c_str());
   rmdir(dir);
@@ -1785,6 +1865,15 @@ int main() {
       fputs("198.18.0.2\n36.158.169.100\n", f);
       fclose(f);
     }
+    if (FILE* f = fopen(v4_file.c_str(), "wb")) {
+      uint32_t rec[4] = {active_src, htonl(0xffffff00u), htonl(0x0a0000feu), htonl(0x076du)};
+      fwrite(rec, sizeof rec, 1, f);
+      fclose(f);
+    }
+    const auto live_route = trap::network_route();
+    check("live publisher supplies matching metered cellular metadata",
+          live_route.addr == active_src && live_route.published && live_route.expensive() &&
+          live_route.functional_type() == 5 && live_route.routed());
     auto necp_fd_res = call(B_necp_open, {});
     int nfd = static_cast<int>(necp_fd_res.v0);
     const uint8_t nparams[] = {250, 4, 0, 0, 0, 0, 0, 0, 0};
@@ -1806,6 +1895,14 @@ int main() {
     dr = trap::dns4(args);
     check("dns4 clears stale resolvers and wakes NECP when publisher exits",
           dr.err == 0 && *P<uint64_t>(kLen) == 0 && readable(nfd));
+    const auto stale_route = trap::network_route();
+    check("publisher exit keeps live reachability but discards matching metered metadata",
+          stale_route.addr == active_src && stale_route.routed() && !stale_route.published &&
+          !stale_route.flags && !stale_route.expensive() && stale_route.functional_type() == 0);
+    *P<uint32_t>(kPeer) = 4;
+    auto info = call(B_necp_client_action, {uint64_t(nfd), 9, G(kPeer), 4, G(2048), 48});
+    check("publisher exit resets NECP transport and cost without losing the live route",
+          !info.err && *P<uint32_t>(2048 + 32) == 0 && *P<uint32_t>(2048 + 40) == 0x1400);
     trap::net_fd_closed(nfd);
     close(nfd);
 
