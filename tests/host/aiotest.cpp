@@ -9,16 +9,19 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#include "../../kernel/bsd_aio.h"
+// Exercise the actual table without exporting a test hook.
+#include "../../kernel/bsd_aio.cpp"
 #include "../../kernel/darwin.h"
 #include "../../kernel/gen/trap_names.inc"
 
@@ -210,6 +213,26 @@ static void test_fsync_waits_for_write(int wfd, int sfd, int sync_op, off_t off,
   snprintf(label, sizeof label, "%s: aio_cancel on in-flight write returns AIO_NOTCANCELED", tag);
   check(run(B_aio_cancel, static_cast<uint64_t>(wfd), ptr(&wcb)).v0 == kAioNotCanceled, label);
 
+  // A spawn child resets on both fork and exec. It can reuse the same aiocb
+  // while the parent's write is still pending, without consuming that write.
+  pid_t child = fork();
+  if (child == 0) {
+    alarm(5);
+    reset();
+    if (run(B_aio_error, ptr(&wcb)).err != d::EINVAL_) _exit(1);
+    reset();
+    wcb.nbytes = 0;  // Do not enter the parent's write gate.
+    _exit(run(B_aio_write, ptr(&wcb)).err || run(B_aio_return, ptr(&wcb)).err);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  if (child > 0) {
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  }
+  check(waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+            run(B_aio_error, ptr(&wcb)).v0 == d::EINPROGRESS_,
+        "child resets and reuses an in-flight aiocb independently");
+
   FsyncThreadArgs fargs{sync_op, wfd, off, &fcb};
   pthread_t ftid{};
   check(pthread_create(&ftid, nullptr, fsync_thread_fn, &fargs) == 0, "spawn fsync thread");
@@ -253,6 +276,63 @@ static void test_fsync_waits_for_write(int wfd, int sfd, int sync_op, off_t off,
         label);
   snprintf(label, sizeof label, "%s: reap write and fsync results", tag);
   check(run(B_aio_return, ptr(&wcb)).v0 == 4 && run(B_aio_return, ptr(&fcb)).v0 == 0, label);
+}
+
+static void test_clean_reset(int fd) {
+  reset();
+  // A same-process reset with no new reservation must not even read slot pages.
+  const auto page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const auto begin = reinterpret_cast<uintptr_t>(g_entries);
+  const auto lo = (begin + page - 1) / page * page;
+  const auto hi = (begin + sizeof g_entries) / page * page;
+  const auto seq = g_seq.load();
+  if (lo < hi && mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE)) abort();
+  reset();
+  if (lo < hi && mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE)) abort();
+  printf("AIO repeat reset: %zu inaccessible pages\n", hi > lo ? (hi - lo) / page : 0);
+  check(g_seq.load() == seq + 1 && g_next_gen == 1 && g_entry_end == 0, "clean reset advances sequence");
+
+  // Simulate a partial reservation inherited with a stale clean flag.
+  pid_t child = fork();
+  if (child == 0) {
+    g_entries[kMaxEntries - 1].ino = 1;
+    reset();
+    _exit(g_entries[kMaxEntries - 1].ino != 0);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  if (child > 0) {
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  }
+  check(waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "fork child scans even with a clean inherited flag");
+
+  char buf;
+  auto cb = make_cb(fd, 0, &buf, 0);
+  check(!run(B_aio_read, ptr(&cb)).err && !run(B_aio_return, ptr(&cb)).err,
+        "reserve and consume between resets");
+  reset();
+  static constexpr unsigned char zero[sizeof(Entry)]{};
+  check(!memcmp(&g_entries[0], zero, sizeof zero), "consumed slot cleared in full");
+}
+
+static void test_full_reset(int fd) {
+  DarwinAiocb table[256];
+  char buf;
+  for (auto& cb : table) cb = make_cb(fd, 0, &buf, 0);
+  DarwinAiocb extra = table[0];
+  for (int round = 0; round < 2; ++round) {
+    bool filled = true;
+    for (auto& cb : table) filled &= run(B_aio_read, ptr(&cb)).err == 0;
+    check(filled && run(B_aio_read, ptr(&extra)).err == d::EAGAIN_, "all 256 slots filled");
+    check(!run(B_aio_return, ptr(&table[127])).err && !run(B_aio_read, ptr(&extra)).err,
+          "reuse a hole in the full table");
+    reset();
+    bool cleared = run(B_aio_return, ptr(&extra)).err == d::EINVAL_;
+    for (auto& cb : table) cleared &= run(B_aio_error, ptr(&cb)).err == d::EINVAL_;
+    check(cleared, "reset discards every completion including the reused slot");
+    reset();
+  }
 }
 
 int main() {
@@ -617,6 +697,9 @@ int main() {
             run(B_aio_return, ptr(&slots[256])).v0 == 1 && run(B_aio_return, ptr(&slots[0])).v0 == 1 &&
             run(B_aio_suspend, ptr(last), 1, ptr(&zero)).err == d::EINVAL_,
         "trimming a sparse tail preserves other requests and eventually empties the table");
+
+  test_full_reset(fd);
+  test_clean_reset(fd);
 
   close(fd);
   if (failures) return 1;
