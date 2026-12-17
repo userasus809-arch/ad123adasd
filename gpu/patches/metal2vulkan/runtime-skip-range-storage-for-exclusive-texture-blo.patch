@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 15:02:06 +0000
+Subject: [PATCH] runtime: skip range storage for exclusive texture blocks
+
+A request longer than a unit fills an allocation of the rounded size, including on a pool hit. Its base is zero and the block leaves the texture set with its only place. Neither scanning existing blocks nor allocating a list of holes can find a second place in it.
+
+Take that block without the initial set lock and register it directly. Keep the existing release path, pool policy, spill handling, allocation limits and gauges. Test live isolation, rounded reuse, a failed take and empty range storage. Race matching long takes and returns in two waves; check distinct live memory and reuse before expiry.
+
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: 1d3fe0171694169afb47a672cd4da2f04a5c6f84 (FengQiuFQ/MapleDroid-Next#40)
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-runtime/src/places.rs     |  78 ++++++++++----
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
+ .../metal2vulkan-runtime/src/tests/places.rs  | 102 ++++++++++++++++++
+ 3 files changed, 160 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..13810e144f5fe5261ef5e66a14f047c1e9088067 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -127,27 +127,7 @@
+         len: u64,
+         align: u64,
+     ) -> Result<(Place, Memory), Error> {
+-        // A place no longer than the block length goes in a block of that length; a longer one
+-        // only in an empty block, the one taken for it, whose bytes past it then stay free.
+-        let serves = |block: &PlaceBlock| match len <= BLOCK_LEN {
+-            true => block.memory.len == BLOCK_LEN,
+-            false => block.live == 0,
+-        };
+-        let mut blocks = lock(&self.blocks);
+-        loop {
+-            for block in blocks.iter_mut().filter(|block| serves(block)) {
+-                // The image's alignment holds in the allocation the block is a range of.
+-                if let Some(offset) = block.free.take_from(len, align, block.memory.base()) {
+-                    block.count(core, len, true);
+-                    let place = Place {
+-                        block: block.memory.id,
+-                        offset,
+-                        len,
+-                    };
+-                    return Ok((place, block.memory));
+-                }
+-            }
+-            drop(blocks);
++        let take = || {
+             let taken =
+                 core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+             let memory = match taken {
+@@ -165,6 +145,49 @@
+                 core.pool.give_back(memory);
+                 return Err(Error::out_of_device_memory());
+             }
++            Ok(memory)
++        };
++        // A longer block fills its pool allocation, including on reuse. It starts at zero
++        // and leaves the set with its only place. Neither a search nor a free list can put
++        // another image in it, even when rounding left bytes past the image.
++        if len > BLOCK_LEN {
++            let memory = take()?;
++            debug_assert_eq!(memory.base(), 0);
++            let mut block = PlaceBlock {
++                memory,
++                free: Ranges { free: Vec::new() },
++                live: 0,
++                placed: 0,
++            };
++            let place = Place {
++                block: memory.id,
++                offset: 0,
++                len,
++            };
++            let mut blocks = lock(&self.blocks);
++            core.counters
++                .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
++            block.count(core, len, true);
++            blocks.push(block);
++            return Ok((place, memory));
++        }
++        let serves = |block: &PlaceBlock| block.memory.len == BLOCK_LEN;
++        let mut blocks = lock(&self.blocks);
++        loop {
++            for block in blocks.iter_mut().filter(|block| serves(block)) {
++                // The image's alignment holds in the allocation the block is a range of.
++                if let Some(offset) = block.free.take_from(len, align, block.memory.base()) {
++                    block.count(core, len, true);
++                    let place = Place {
++                        block: block.memory.id,
++                        offset,
++                        len,
++                    };
++                    return Ok((place, block.memory));
++                }
++            }
++            drop(blocks);
++            let memory = take()?;
+             blocks = lock(&self.blocks);
+             core.counters
+                 .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
+@@ -186,7 +209,9 @@
+             return;
+         };
+         let block = &mut blocks[index];
+-        block.free.give(place.offset, place.len);
++        if place.len <= BLOCK_LEN {
++            block.free.give(place.offset, place.len);
++        }
+         block.count(core, place.len, false);
+         if block.live == 0 {
+             let emptied = blocks.remove(index);
+@@ -214,6 +239,15 @@
+             block.memory.base() + place.offset,
+         ))
+     }
++
++    /// For the device tests: heap slots kept for free ranges in the set.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn range_slots(&self) -> usize {
++        lock(&self.blocks)
++            .iter()
++            .map(|block| block.free.free.capacity())
++            .sum()
++    }
+ }
+ 
+ /// A block's free ranges, `start..end` by offset, no two adjacent.
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..96f5b08ad15d889cae0355d10ea707b16300cb27 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -675,6 +675,7 @@
+     LodClampVariantsFull = "lod_clamp_variants_full",
+     LodClampVariantsKept = "lod_clamp_variants_kept",
+     LodClampVariantsLoop = "lod_clamp_variants_loop",
++    LongPlaces = "long_places",
+     LoopEnables = "loop_enables",
+     LostWritesDiscard = "lost_writes_discard",
+     LostWritesEarlyTests = "lost_writes_early_tests",
+@@ -817,6 +818,7 @@
+     OwnCommandBuffers = "own_command_buffers",
+     OwnImageMoves = "own_image_moves",
+     OwnThreadWaits = "own_thread_waits",
++    ParallelLongPlaces = "parallel_long_places",
+     PassCountsAlphaPlane = "pass_counts_alpha_plane",
+     PassCountsAlphaPlaneUnread = "pass_counts_alpha_plane_unread",
+     PassCountsCopyFirst = "pass_counts_copy_first",
+diff --git a/crates/metal2vulkan-runtime/src/tests/places.rs b/crates/metal2vulkan-runtime/src/tests/places.rs
+index c63c63c322b41cdd207f8479ca5b404e082dd3e5..dd5a853a0cbe484babd03c9390e381ffa1d08106 100644
+--- a/crates/metal2vulkan-runtime/src/tests/places.rs
++++ b/crates/metal2vulkan-runtime/src/tests/places.rs
+@@ -93,6 +93,7 @@
+     use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
+     use crate::tests::command::on_device::{pass_events, PATIENCE};
+     use crate::tests::devices_of_the_cfgs_kind;
++    use crate::tests::labels::Label;
+     use crate::texture::TextureObject;
+     use crate::{
+         Device, DeviceOptions, Gauges, IndexClass, MemoryClass, PixelFormat, TextureDescriptor,
+@@ -266,6 +267,107 @@
+         }
+     }
+ 
++    /// A long texture has an exclusive block, even when its length leaves a rounded tail.
++    /// Only the pool tracks free ranges there; the texture set needs none.
++    #[test]
++    fn long_places_reuse_whole_allocations_without_range_storage() {
++        use crate::tests::allocation_retries::settle;
++        use crate::tests::command::on_device::each_device;
++        use std::sync::atomic::Ordering::Relaxed;
++
++        each_device(Label::LongPlaces, |name, _, device| {
++            let core = device.core();
++            settle(&device);
++            let _ahead = core.pool.hold_ahead();
++            let _clock = core.pool.hold_idle_clock();
++            let places = &core.places;
++            let counters = device.counters();
++            let unit = MemoryClass::Private.block_len();
++            let len = unit + 1;
++            let (a, first) = places.place(core, len, 4096).unwrap();
++            let (b, second) = places.place(core, len, 4096).unwrap();
++            assert_ne!(first.device_memory(), second.device_memory(), "{name}");
++            assert_eq!((a.offset, b.offset), (0, 0), "{name}");
++            let slots = places.range_slots();
++            places.release(core, a);
++            let before = counters.metrics();
++            let (c, again) = places.place(core, first.len, 65536).unwrap();
++            assert_eq!(again.device_memory(), first.device_memory(), "{name}");
++            assert_ne!(c.block(), a.block(), "{name}");
++            assert_eq!(c.offset, 0, "{name}");
++            let after = counters.metrics();
++            assert_eq!(after.private_long_reuses, before.private_long_reuses + 1);
++            assert_eq!(
++                after.texture_block_allocations.count,
++                before.texture_block_allocations.count
++            );
++            places.release(core, b);
++            places.release(core, c);
++            assert_eq!(texture_blocks(&counters.gauges()), [0; 4], "{name}");
++            assert_eq!(places.blocks(), 0, "{name}");
++            // The returned blocks are idle. Failing the first call frees them and retries
++            // the Private type once. Fail that call too: a spill must not become a place.
++            let before = counters.metrics();
++            core.fail_private.store(2, Relaxed);
++            let failed = places.place(core, first.len * 2, 4096);
++            assert_eq!(core.fail_private.load(Relaxed), 0, "{name}");
++            let after = counters.metrics();
++            assert_eq!(after.allocation_retries, before.allocation_retries + 1);
++            assert_eq!(
++                after.allocation_retries_made,
++                before.allocation_retries_made
++            );
++            assert!(matches!(failed, Err(e) if e.is_out_of_device_memory()));
++            assert_eq!(texture_blocks(&counters.gauges()), [0; 4], "{name}");
++            assert_eq!(places.blocks(), 0, "{name}");
++            assert_eq!(slots, 0, "{name}: exclusive blocks own no range storage");
++        });
++    }
++
++    /// Concurrent takes of equal rounded length still need separate live blocks. Return
++    /// them concurrently, then take the same sizes in reverse before the idle deadline.
++    #[test]
++    fn parallel_long_places_reuse_only_returned_blocks() {
++        use crate::tests::command::on_device::each_device;
++
++        each_device(Label::ParallelLongPlaces, |name, _, device| {
++            let core = device.core();
++            let counters = device.counters();
++            let len = 24_248_320;
++            let wave = |sizes: [u64; 4]| {
++                thread::scope(|s| {
++                    let takes = sizes.map(|n| s.spawn(move || core.places.place(core, n, 4096)));
++                    let live = takes.map(|t| t.join().unwrap().unwrap());
++                    for (i, (place, memory)) in live.iter().enumerate() {
++                        assert_eq!(place.offset, 0, "{name}");
++                        for (_, other) in &live[..i] {
++                            assert_ne!(memory.device_memory(), other.device_memory(), "{name}");
++                        }
++                    }
++                    assert_eq!(core.places.range_slots(), 0, "{name}");
++                    let now = crate::host_time();
++                    for (place, _) in live {
++                        s.spawn(move || core.places.release(core, place));
++                    }
++                    now
++                })
++            };
++            let since = wave([len, len - 1, len, len - 1]);
++            let before = counters.metrics();
++            wave([len - 1, len, len - 1, len]);
++            let after = counters.metrics();
++            assert_eq!(texture_blocks(&counters.gauges()), [0; 4], "{name}");
++            assert_eq!(core.places.blocks(), 0, "{name}");
++            if crate::host_time() - since < crate::memory::IDLE_AGE_NANOS {
++                assert_eq!(after.private_long_reuses, before.private_long_reuses + 4);
++                assert_eq!(
++                    after.texture_block_allocations.count,
++                    before.texture_block_allocations.count
++                );
++            }
++        });
++    }
++
+     /// The consumer's Private allocations' gauges: each held whole, its blocks' bytes, and the
+     /// sparse ones, holding less than a sixteenth of their length.
+     fn takes(gauges: &Gauges) -> [u64; 4] {
