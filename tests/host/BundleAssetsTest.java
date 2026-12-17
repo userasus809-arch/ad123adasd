@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.util.Arrays;
+import java.io.InputStream;
+import java.io.FilterInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -44,7 +49,61 @@ public final class BundleAssetsTest {
         });
     }
 
+    private static InputStream shortReads(byte[] data, int limit) {
+        return new ByteArrayInputStream(data) {
+            private boolean zero = true;
+
+            @Override public int read(byte[] buf, int off, int len) {
+                if (zero) {
+                    zero = false;
+                    return 0;
+                }
+                return super.read(buf, off, Math.min(limit, len));
+            }
+        };
+    }
+
+    private static void streamChecks() throws IOException {
+        BundleAssets.Contents contents = new BundleAssets.Contents();
+        for (int size : new int[]{4, 0, 1, 3, 32767, 32768, 32769, 65539}) {
+            byte[] data = Arrays.copyOf(MACHO_64, size);
+            int mode = size < 4 ? 0644 : 0755;
+            check(contents.matches(shortReads(data, 3), shortReads(data, 7), size));
+            check(contents.mode(false) == mode);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            contents.copy(shortReads(data, 1), out, size);
+            check(contents.mode(false) == mode && Arrays.equals(data, out.toByteArray()));
+            byte[] other = Arrays.copyOf(data, size + 1);
+            check(!contents.matches(shortReads(data, 7), shortReads(other, 2), size));
+            check(!contents.matches(shortReads(other, 2), shortReads(data, 7), size + 1));
+            if (size > 0) {
+                data[size - 1] ^= 1;
+                check(!contents.matches(shortReads(data, 3), new ByteArrayInputStream(other, 0, size), size));
+            }
+        }
+        // Even an early mismatch must not hide a read failure at the other end.
+        IOException failure = new IOException("late failure");
+        InputStream old = new FilterInputStream(new ByteArrayInputStream(new byte[65536])) {
+            @Override public int read(byte[] buf, int off, int len) throws IOException {
+                int n = super.read(buf, off, len);
+                if (n < 0) throw failure;
+                return n;
+            }
+        };
+        try {
+            contents.matches(new ByteArrayInputStream(Arrays.copyOf(MACHO_64, 65536)), old, 65536);
+            throw new AssertionError();
+        } catch (IOException expected) {
+            check(expected == failure);
+        }
+        try {
+            contents.copy(shortReads(MACHO_64, 2), new ByteArrayOutputStream(), MACHO_64.length + 1);
+            throw new AssertionError();
+        } catch (IOException expected) { /* short ZIP entry */ }
+    }
+
     public static void main(String[] args) throws Exception {
+        streamChecks();
         Path tmp = Files.createTempDirectory("bundle-assets-test");
         try {
             File apk = tmp.resolve("test.apk").toFile();

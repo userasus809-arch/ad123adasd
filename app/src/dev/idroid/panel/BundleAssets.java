@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -95,6 +94,7 @@ final class BundleAssets {
             if (fast > 0) return fast;
         }
         int files = 0;
+        Contents contents = new Contents();
         Set<File> verifiedDirs = new HashSet<>();
         List<String> manifest = stampFile != null ? new ArrayList<>() : null;
         boolean canStamp = stampFile != null;
@@ -113,21 +113,19 @@ final class BundleAssets {
                 if (!parent.mkdirs() && !parent.isDirectory())
                     throw new IOException("cannot create bundle directory: " + parent);
                 ensureDirModes(parent, to, verifiedDirs, chmod);
-                byte[] bytes;
-                try (InputStream in = apk.getInputStream(e)) {
-                    bytes = readAll(in, e.getSize());
-                }
-                int mode = (executableFiles || isMachO(bytes)) ? 0755 : 0644;
-                if (f.exists() && f.length() == bytes.length
-                        && Arrays.equals(bytes, readAll(f, bytes.length))) {
+                int mode;
+                if (f.exists() && f.length() == e.getSize() && contents.matches(apk, e, f)) {
+                    mode = contents.mode(executableFiles);
                     chmod.chmod(f, mode);
                 } else {
-                    // A new file, not the old one written over: a process that has it mapped keeps its own.
+                    // Keep upstream's unique temporary inode and atomic replacement.
                     File fresh = File.createTempFile(".bundle-", ".new", parent);
                     try {
-                        try (OutputStream out = new FileOutputStream(fresh)) {
-                            out.write(bytes);
+                        try (InputStream in = apk.getInputStream(e);
+                             OutputStream out = new FileOutputStream(fresh)) {
+                            contents.copy(in, out, e.getSize());
                         }
+                        mode = contents.mode(executableFiles);
                         chmod.chmod(fresh, mode);
                         if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
                     } catch (IOException | RuntimeException failure) {
@@ -268,31 +266,68 @@ final class BundleAssets {
                 || m == 0xCAFEBABE || m == 0xBEBAFECA;
     }
 
-    // A stamp miss compares multi-megabyte graphics files. Read straight into the
-    // result when the size is right, but never require the hint to match or reserve
-    // more than 8 MiB up front. A larger or growing file takes the old slow path.
-    private static byte[] readAll(InputStream in, long size) throws IOException {
-        ByteArrayOutputStream all = new ByteArrayOutputStream();
-        if (size >= 0 && size <= (8 << 20)) {
-            byte[] bytes = new byte[(int) size];
-            for (int off = 0; off < bytes.length; ) {
-                int n = in.read(bytes, off, bytes.length - off);
-                if (n <= 0) return Arrays.copyOf(bytes, off);
-                off += n;
-            }
-            int extra = in.read();
-            if (extra < 0) return bytes;
-            all.write(bytes);
-            all.write(extra);
-        }
-        byte[] buf = new byte[65536];
-        for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
-        return all.toByteArray();
-    }
+    // One pair of buffers per archive walk, not whole arrays per entry. On a
+    // same-size mismatch install reopens the ZIP entry to write the new file.
+    static final class Contents {
+        private byte[] asset, disk;
+        private boolean machO;
 
-    private static byte[] readAll(File f, int size) throws IOException {
-        try (InputStream in = new FileInputStream(f)) {
-            return readAll(in, size);
+        int mode(boolean executable) {
+            return executable || machO ? 0755 : 0644;
+        }
+
+        // ZIP and file streams need not return the same number of bytes per read.
+        private static int fill(InputStream in, byte[] buf) throws IOException {
+            int n = 0;
+            while (n < buf.length) {
+                int count = in.read(buf, n, buf.length - n);
+                if (count < 0) break;
+                if (count == 0) {
+                    int b = in.read();
+                    if (b < 0) break;
+                    buf[n++] = (byte) b;
+                } else n += count;
+            }
+            return n;
+        }
+
+        private int readAsset(InputStream in, long offset, long size) throws IOException {
+            if (asset == null) asset = new byte[32768];
+            int n = fill(in, asset);
+            if (offset == 0) machO = n >= 4 && isMachO(asset);
+            if (n == 0 && size >= 0 && offset != size) throw new IOException("wrong bundle entry size");
+            return n;
+        }
+
+        boolean matches(ZipFile apk, ZipEntry e, File file) throws IOException {
+            try (InputStream in = apk.getInputStream(e); InputStream old = new FileInputStream(file)) {
+                return matches(in, old, e.getSize());
+            }
+        }
+
+        private boolean equalBlock(int n) {
+            if (n == asset.length) return Arrays.equals(asset, disk);
+            for (int i = 0; i < n; i++) if (asset[i] != disk[i]) return false;
+            return true;
+        }
+
+        boolean matches(InputStream in, InputStream old, long size) throws IOException {
+            boolean equal = true;
+            long offset = 0;
+            // Finish both streams even on mismatch: don't hide a later I/O error.
+            for (;;) {
+                int n = readAsset(in, offset, size);
+                if (disk == null) disk = new byte[asset.length];
+                int m = fill(old, disk);
+                if (n == 0 && m == 0) return equal;
+                if (equal && (n != m || !equalBlock(n))) equal = false;
+                offset += n;
+            }
+        }
+
+        void copy(InputStream in, OutputStream out, long size) throws IOException {
+            long offset = 0;
+            for (int n; (n = readAsset(in, offset, size)) > 0; offset += n) out.write(asset, 0, n);
         }
     }
 }
