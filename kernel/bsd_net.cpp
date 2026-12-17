@@ -2984,6 +2984,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 27: opt = IP_RECVTOS; break;
       case 9:    // Darwin IP_MULTICAST_IF -> Linux IP_MULTICAST_IF (32)
       case 66: { // Darwin IP_MULTICAST_IFINDEX -> Linux IP_MULTICAST_IF (32)
+        if (get && opt == 9) { opt = 32 /*IP_MULTICAST_IF*/; break; }
         if (get) { policy = true; break; }
         if (!a[3] || a[4] < 4) return Sys::fail(d::EINVAL_);
         if (!vm::range_in_guest(a[3], std::min<uint64_t>(a[4], 12))) return Sys::fail(d::EFAULT_);

@@ -880,6 +880,12 @@ int main() {
       return gr.err == 0 ? *P<int32_t>(kData + 32) : -999;
     };
 
+    check("IP_MULTICAST_IF initially uses the default address", getopt_int(u, IPPROTO_IP, 9) == 0);
+    *P<uint32_t>(kData) = htonl(INADDR_LOOPBACK);
+    auto select_multicast = call(B_setsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 9, G(kData), 4});
+    check("IP_MULTICAST_IF returns the selected IPv4 address",
+          !select_multicast.err && static_cast<uint32_t>(getopt_int(u, IPPROTO_IP, 9)) == htonl(INADDR_LOOPBACK));
+
     // 1-byte IP_MULTICAST_TTL and 132-byte #pragma pack(4) MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP on lo0 (ifindex 1).
     *P<uint8_t>(kData) = 3;
     r = call(B_setsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 10 /*IP_MULTICAST_TTL*/, G(kData), 1});
@@ -906,6 +912,12 @@ int main() {
 
     int u_dup = dup(u);
     trap::necp_duplicated(u, u_dup);
+    check("IP_MULTICAST_IF retains the selected address across dup",
+          u_dup >= 0 && static_cast<uint32_t>(getopt_int(u_dup, IPPROTO_IP, 9)) == htonl(INADDR_LOOPBACK));
+    *P<uint32_t>(kData) = 0;
+    check("IP_MULTICAST_IF reset through alias updates the original",
+          !call(B_setsockopt, {static_cast<uint64_t>(u_dup), IPPROTO_IP, 9, G(kData), 4}).err &&
+          getopt_int(u, IPPROTO_IP, 9) == 0);
     *P<int32_t>(kData) = 1;
     check("enable IP_RECVDSTADDR on dup alias",
           u_dup >= 0 && call(B_setsockopt, {static_cast<uint64_t>(u_dup), IPPROTO_IP, 7, G(kData), 4}).err == 0);
