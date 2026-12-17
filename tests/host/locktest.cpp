@@ -600,6 +600,8 @@ int main() {
     const char* folder = "/Applications/Files.app/PlugIns/Folder.appex/Folder";
     const char* webkit = "/System/Library/ExtensionKit/Extensions/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent";
     const char* daemon = "/usr/libexec/duetexpertd";
+    const char* image = "/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/Contents/MacOS/WallpaperImageExtension";
+    const char* aerial = "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/MacOS/WallpaperAerialsExtension";
     const char* app = "/Applications/MobileSafari.app/MobileSafari";
     struct {
       const char* path;
@@ -607,6 +609,7 @@ int main() {
       int want;
     } cases[] = {
         {widget, 15, 0}, {share, 15, -1}, {folder, 15, -1}, {webkit, 15, -1}, {daemon, 15, -1},
+        {image, 33, -1}, {aerial, 33, -1}, {image, 11, 0}, {aerial, 11, 0},
         {share, 11, 0},  {folder, 11, 0}, {webkit, 11, -1}, {daemon, 11, -1},
         {webkit, 8, 1},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
     };
