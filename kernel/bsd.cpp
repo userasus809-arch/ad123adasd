@@ -38,12 +38,15 @@
 #include <vector>
 
 #include "avc.h"
+#include "video_surface.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "fileport.h"
+#include "gpu.h"
+#include "iosurface.h"
 #include "lock.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -200,6 +203,39 @@ bool folder_provider() {
   return match;
 }
 
+// A decoder can fill a locked IOSurface in place. Only send the device
+// RAM to the app's authenticated video socket, never an arbitrary fd.
+Sys send_video_surface(int fd, uint64_t arg) {
+  if (!avc::active.mac || !avc::registered.load() || !arg) return Sys::fail(d::EINVAL_);
+  sockaddr_un peer{};
+  socklen_t len = sizeof(peer);
+  ucred owner{};
+  socklen_t size = sizeof(owner);
+  char expected[path::kMax];
+  struct stat a{}, b{};
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) || peer.sun_family != AF_UNIX ||
+      peer.sun_path[0] != '/' || !memchr(peer.sun_path, 0, sizeof(peer.sun_path)) ||
+      getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &owner, &size) || owner.uid != getuid() ||
+      snprintf(expected, sizeof(expected), "%s/../avc.sock", path::root()) >= static_cast<int>(sizeof(expected)) ||
+      lstat(expected, &a) || !S_ISSOCK(a.st_mode) || lstat(peer.sun_path, &b) ||
+      a.st_dev != b.st_dev || a.st_ino != b.st_ino)
+    return Sys::fail(d::EACCES_);
+  avc::VideoSurface frame;
+  memcpy(&frame, gp<void>(arg), sizeof frame);
+  uint64_t at, capacity;
+  int ram;
+  if (!frame.luma || frame.luma > 4096 * 2304 * 2 || frame.uv <= frame.y ||
+      frame.uv - frame.y < frame.luma || frame.uv - frame.y > frame.luma + 65536)
+    return Sys::fail(d::EINVAL_);
+  uint64_t bytes = frame.uv - frame.y + frame.luma / 2;
+  if (!iosurface::ram_pixels(frame.id, frame.y, bytes, &at) ||
+      !gpu::surface_ram(&ram, &capacity) || at > capacity || bytes > capacity - at || at > INT32_MAX)
+    return Sys::fail(d::EINVAL_);
+  auto result = avc::write_surface(fd, ram, static_cast<uint32_t>(at), static_cast<uint32_t>(frame.uv - frame.y));
+  if (result == avc::Transfer::Fallback) return Sys::fail(d::EIO_);
+  return Sys::ok(result == avc::Transfer::Complete ? 0 : 1);
+}
+
 Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 0) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
@@ -313,7 +349,7 @@ Sys open_microphone(int dflags, bool demand) {
   return host(fd);
 }
 
-// Guard private reply sockets across guest fork, close, dup and exec.
+// Guard private reply sockets and video fences across guest fork, close, dup and exec.
 Lock g_open_lock;
 std::vector<int> g_pending_opens;
 bool g_execing;
@@ -810,12 +846,14 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     }
     return host(fd);
   }
-  if (avc::requested && (!strcmp(host_path, avc::kDevice) || !strcmp(host_path, avc::kHevcDevice))) {
-    unsigned codec = !strcmp(host_path, avc::kDevice) ? avc::kAvc : avc::kHevc;
+  if (unsigned codec = avc::requested ? avc::device_codec(host_path) : 0) {
     if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
     if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
       return Sys::fail(d::EACCES_);
-    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, codec);
+    // A reattached listener must understand the entire negotiated protocol.
+    unsigned required = codec;
+    if (avc::active.mac) required |= avc::kSurfaces;
+    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
   }
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
@@ -1858,6 +1896,43 @@ Lock g_ulock_waiters_lock;
 
 }  // namespace
 
+// Serialize pipe creation and retirement with fork, never a socket or
+// fence wait. The high slots also keep guest fd operations off the pipe.
+VideoFence::VideoFence() {
+  Hold hold(g_open_lock);
+  int pair[2];
+  if (g_execing || pipe2(pair, O_CLOEXEC | O_NONBLOCK)) return;
+  reader = fcntl(pair[0], F_DUPFD_CLOEXEC, fileport::kPrivate);
+  if (reader >= 0) writer = fcntl(pair[1], F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(pair[0]);
+  close(pair[1]);
+  if (writer < 0) {
+    if (reader >= 0) close(std::exchange(reader, -1));
+    return;
+  }
+  g_pending_opens.push_back(reader);
+  g_pending_opens.push_back(writer);
+  ++g_opening;
+}
+
+void VideoFence::drop_reader() {
+  Hold hold(g_open_lock);
+  std::erase(g_pending_opens, reader);
+  close(std::exchange(reader, -1));
+}
+
+VideoFence::~VideoFence() {
+  if (writer < 0) return;
+  Hold hold(g_open_lock);
+  if (reader >= 0) {
+    std::erase(g_pending_opens, reader);
+    close(reader);
+  }
+  std::erase(g_pending_opens, writer);
+  close(writer);
+  --g_opening;
+}
+
 // SETEXEC can otherwise replace a descriptor under an outstanding flock
 // and unmap the waiting thread's stack before the syscall returns.
 bool begin_open_exec() {
@@ -2529,6 +2604,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
       const uint32_t req = static_cast<uint32_t>(a[1]);
       const int fd = static_cast<int>(a[0]);
+      if (req == avc::kVideoSurface) return send_video_surface(fd, a[2]);
       if (req == 0x40487413u || req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)
         return do_ioctl_termios(fd, req, a[2]);
       if (req == 0x40087468u)  // TIOCGWINSZ
