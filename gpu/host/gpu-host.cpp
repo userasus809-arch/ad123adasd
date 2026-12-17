@@ -994,6 +994,7 @@ class Host {
     apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
+    std::vector<uint8_t> reply_scratch;  // one bounded owned buffer between control batches
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
@@ -1008,6 +1009,8 @@ class Host {
       std::vector<PendingReply> pending_replies;
       bool copied = false;
       auto flush_control = [&]() {
+        if (reply_scratch.capacity() > kLifecycleReplyMax)
+          std::vector<uint8_t>().swap(reply_scratch);
         if (copied) {
           copy_changed_.notify_all();
           copied = false;
@@ -1026,7 +1029,7 @@ class Host {
                   continue;
                 }
                 if (it->second.type == msg.type) {
-                  it->second.reply = std::move(msg.bytes);
+                  it->second.reply.swap(msg.bytes);
                   it->second.done = true;
                   it->second.changed.notify_one();
                 }
@@ -1045,6 +1048,14 @@ class Host {
                                               refused ? refused_key : nullptr);
                 deferred_answered = true;
               }
+            }
+            // The client may have lent its empty output to the waiter. Retain
+            // at most one short owned buffer, never a pointer into that client.
+            for (auto& msg : pending_replies) {
+              msg.bytes.clear();
+              if (msg.bytes.capacity() <= kLifecycleReplyMax &&
+                  msg.bytes.capacity() > reply_scratch.capacity())
+                reply_scratch.swap(msg.bytes);
             }
             pending_replies.clear();
           }
@@ -1065,7 +1076,8 @@ class Host {
           // only one not answering a present needs to join the owned replies below. Copy
           // before giving the ring back, but take present_lock_ only after doing so.
           const auto* record = const_cast<const uint8_t*>(rec);
-          std::vector<uint8_t> bytes;
+          auto& bytes = reply_scratch;
+          bytes.clear();
           RgfxComplete complete;
           const bool plain = h.type == RGFX_EVT_COMPLETE && h.size == sizeof complete;
           if (plain) {
@@ -1228,7 +1240,10 @@ class Host {
       const uint32_t type = write_ring0_record(message, seqno, pad);
       if (reply_type != 0) {
         std::lock_guard<std::mutex> hold(lock_);
-        waiters_.try_emplace(seqno, reply_type, type, is_seed, seed_order);
+        auto pending = waiters_.try_emplace(seqno, reply_type, type, is_seed, seed_order).first;
+        // Transfer empty storage only, before publishing the waiter to the device.
+        if (reply && reply->empty() && reply->capacity() <= kLifecycleReplyMax)
+          pending->second.reply.swap(*reply);
       }
       publish_ring0();
     }
@@ -2041,7 +2056,7 @@ class Host {
           std::lock_guard<std::mutex> hold(lock_);
           c.submits_noted[type]++;
         }
-        std::vector<uint8_t> reply;
+        auto& reply = struct_out;
         uint64_t seqno = 0;
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
           RgfxTextureFromIOSurface texture;
@@ -2130,7 +2145,10 @@ class Host {
         out[0] = seqno;
         if (shared_asked) out[1] = shared_hit ? 1 : 0;
         const size_t n = std::min<size_t>({reply.size(), rq.struct_out_max, kLifecycleReplyMax});
-        struct_out.assign(reply.begin(), reply.begin() + static_cast<ptrdiff_t>(n));
+        if (reply.capacity() <= kLifecycleReplyMax)
+          reply.resize(n);
+        else
+          std::vector<uint8_t>(reply.begin(), reply.begin() + static_cast<ptrdiff_t>(n)).swap(reply);
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodTakeAnswers: {
