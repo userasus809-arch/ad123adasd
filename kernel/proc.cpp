@@ -1763,7 +1763,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
+  trap::reset_sync_after_fork(false);
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(canonical, argv, envp);

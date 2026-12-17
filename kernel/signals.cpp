@@ -878,9 +878,10 @@ void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
   new (&g_retired_lock) Lock();
-  // The threads of the parent but this one are not here.
+  // Drop the parent's other threads. Rewriting empty slots would copy
+  // otherwise shared pages of the live table after fork.
   for (auto& slot : g_live)
-    if (slot.load() != g_tls_th) slot.store(nullptr);
+    if (auto* th = slot.load(); th && th != g_tls_th) slot.store(nullptr);
 }
 
 bool thread_registered(const ThreadHost* th) { return live_has(th); }
