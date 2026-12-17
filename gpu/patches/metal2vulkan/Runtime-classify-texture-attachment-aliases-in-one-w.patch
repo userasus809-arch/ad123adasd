@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:09:19 +0000
+Subject: [PATCH] Runtime: classify texture attachment aliases in one walk
+
+Visit the targets once for each texture inspected in attachment_reads.
+Keep the first direct match and distinguish other planes sharing its
+hazard from additional direct targets. Continue to reject any stand-in
+or YCbCr plane whose value is only stored at pass end.
+
+The lazy own-input preflight still checks uniqueness before an upgrade.
+Only reuse a proven unique target in the regular read check. Do not retain
+aliases across draws or alter any ordering or MSAA state.
+
+Port the original Next #98 runtime change unchanged to the current source.
+Carry its target-walk budget into the existing current blended readback
+regression without changing that regression's pixel or barrier assertions.
+Only bound walks for feedback-loop or in-place reads; shadow-copy traversal
+is outside that budget. Keep the full pixel comparison unconditional.
+
+Historical checks are recorded in Next #98; no build or regression was
+executed locally for this port. Current-head verification is left to CI.
+
+Original-source: FengQiuFQ/MapleDroid-Next#98
+Source-commit: 89e8eda (local metal2vulkan)
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 92 ++++++++++---------
+ .../src/tests/in_place_reads.rs               | 15 +++
+ 2 files changed, 65 insertions(+), 42 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e5a3b1785086c4b5e555802b652a57532177446b..a7a0ad60fc7668212927567af36d5944232bd8a1 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5744,26 +5744,34 @@
+                 continue;
+             };
+             let hazard = texture.hazard_id();
+-            let shared = || (self.pass.targets()).filter(move |t| t.texture.hazard_id() == hazard);
+-            // A plane the pass renders in its stand-in (`crate::pass::StandIn`) holds what the
+-            // pass rendered only at its end: a read of that plane through a texture is refused. A
+-            // read of another of the surface's planes (which share one hazard id) does not reach
+-            // what the stand-in renders. So are a two-plane RGB attachment's planes, which the
+-            // pass's store writes as it ends (`crate::pass::YCbCrTarget`).
+-            let image = (!texture.texels()).then(|| texture.image());
+-            let stored = |t: &Target| {
+-                let planes = t.ycbcr.as_deref().map_or(&[][..], |y| &y.planes[..]);
+-                planes.iter().any(|p| Some(p.image) == image)
+-            };
+-            if (shared().filter_map(|t| t.stand_in.as_ref())).any(|s| Some(s.plane) == image)
+-                || shared().any(stored)
+-            {
+-                return Err(Error::Unsupported(Gap::Draw {
+-                    kind: DrawKind::AttachmentRead,
+-                }));
++            // All aliases matter for an in-place read. For an ordinary read only
++            // direct targets count, but a plane stored at pass end is never readable.
++            let mut rendered = None;
++            let mut multiple = false;
++            let mut other_plane = false;
++            let shared = (self.pass.targets()).filter(|t| t.texture.hazard_id() == hazard);
++            for t in shared {
++                if t.stand_in.is_none() && t.ycbcr.is_none() {
++                    if rendered.is_some() {
++                        multiple = true;
++                    } else {
++                        rendered = Some(t);
++                    }
++                    continue;
++                }
++                let image = (!texture.texels()).then(|| texture.image());
++                if t.stand_in.as_ref().is_some_and(|s| Some(s.plane) == image)
++                    || t.ycbcr
++                        .as_deref()
++                        .is_some_and(|y| y.planes.iter().any(|p| Some(p.image) == image))
++                {
++                    return Err(Error::Unsupported(Gap::Draw {
++                        kind: DrawKind::AttachmentRead,
++                    }));
++                }
++                other_plane = true;
+             }
+-            let mut rendered = shared().filter(|t| t.stand_in.is_none() && t.ycbcr.is_none());
+-            let Some(target) = rendered.next() else {
++            let Some(target) = rendered else {
+                 continue;
+             };
+             let a = &target.attachment;
+@@ -5773,14 +5781,18 @@
+             if !reaches && !moved {
+                 continue;
+             }
+-            if let Some(color) = self.in_place_color(draws, (table, slot, access), texture) {
+-                found.in_place.slots.push((slot, color));
+-                continue;
++            if !multiple && !other_plane && self.own_inputs() {
++                if let Some(color) =
++                    self.in_place_color_match(draws, (table, slot, access), texture, Some(target))
++                {
++                    found.in_place.slots.push((slot, color));
++                    continue;
++                }
+             }
+             let readable = texture.attachment_reads()
+                 && !access.writes()
+                 && (table == FRAGMENT || !reaches)
+-                && rendered.next().is_none();
++                && !multiple;
+             if !readable {
+                 return Err(Error::Unsupported(Gap::Draw {
+                     kind: DrawKind::AttachmentRead,
+@@ -5952,11 +5964,14 @@
+     /// (`crate::render_pass::own_input`), and as no other attachment. Such a slot's every texel
+     /// read is a fetch at level 0 of its fragment's own pixel, which is that attachment's texel at
+     /// the pixel (`docs/RESOURCE-ID.md`). `None` for any other.
++    /// The lazy upgrade check runs before attachment classification, so it must
++    /// still establish uniqueness itself when no proven unique target is supplied.
+     fn in_place_color_match(
+         &self,
+         draws: &Draws,
+         (table, slot, access): (usize, u32, Access),
+         texture: &Arc<TextureInner>,
++        unique: Option<&Target>,
+     ) -> Option<u32> {
+         if table != FRAGMENT
+             || access.writes()
+@@ -5964,12 +5979,17 @@
+         {
+             return None;
+         }
+-        let hazard = texture.hazard_id();
+-        let mut shared = (self.pass.targets()).filter(|t| t.texture.hazard_id() == hazard);
+-        let target = shared.next()?;
+-        if shared.next().is_some() {
+-            return None;
+-        }
++        let target = if let Some(target) = unique {
++            target
++        } else {
++            let hazard = texture.hazard_id();
++            let mut shared = (self.pass.targets()).filter(|t| t.texture.hazard_id() == hazard);
++            let target = shared.next()?;
++            if shared.next().is_some() {
++                return None;
++            }
++            target
++        };
+         let color = (self.pass.colors.iter().take(IN_PLACE_COLORS as usize))
+             .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))?;
+         let a = &target.attachment;
+@@ -5986,18 +6006,6 @@
+         same.then_some(color as u32)
+     }
+ 
+-    fn in_place_color(
+-        &self,
+-        draws: &Draws,
+-        slot: (usize, u32, Access),
+-        texture: &Arc<TextureInner>,
+-    ) -> Option<u32> {
+-        if !self.own_inputs() {
+-            return None;
+-        }
+-        self.in_place_color_match(draws, slot, texture)
+-    }
+-
+     /// Whether a draw of `draws` with the currently bound fragment textures will read a colour
+     /// attachment in place and therefore needs the `own_inputs` (two-subpass on Adreno) form.
+     fn draw_needs_own_inputs(&self, draws: &Draws, executes: bool) -> bool {
+@@ -6016,7 +6024,7 @@
+                 {
+                     if let Some(texture) = self.tables[table].texture(slot) {
+                         if self
+-                            .in_place_color_match(draws, (table, slot, access), texture)
++                            .in_place_color_match(draws, (table, slot, access), texture, None)
+                             .is_some()
+                         {
+                             return true;
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index fcb852f927370f935a77b2485bce9bd76c524739..445bac193151e7b16c2806d535b9935cee5b4f5f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -477,6 +477,8 @@
+                 draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                 draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                 draw(encoder.set_fragment_texture(Some(&color), 0));
++                let walks = || crate::pass::TARGET_WALKS.with(std::cell::Cell::get);
++                let mut read_walks = 0;
+                 for _ in 0..ROUNDS {
+                     draw(encoder.set_render_pipeline_state(&adding));
+                     for _ in 0..3 {
+@@ -484,7 +486,9 @@
+                     }
+                     draw(encoder.memory_barrier());
+                     draw(encoder.set_render_pipeline_state(&reading));
++                    let before = walks();
+                     draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                    read_walks += walks() - before;
+                     draw(encoder.memory_barrier());
+                 }
+                 encoder.end_encoding();
+@@ -510,6 +514,17 @@
+                     .filter(|t| f32::from_le_bytes(**t) != want)
+                     .count();
+                 assert_eq!(wrong, 0, "{name}: pass {round}: texels that are not {want}");
++                if round == 0 {
++                    println!("{name}: {read_walks} attachment walks for {ROUNDS} reads");
++                }
++                // Shadow copies also walk the targets to check reusable copied areas.
++                // Bound the classification budget only for reads that need no shadow copy.
++                if core.feedback_loop || in_place {
++                    assert!(
++                        read_walks <= 2 * u64::from(ROUNDS) + 1,
++                        "{name}: pass {round}: {read_walks} attachment walks for {ROUNDS} reads"
++                    );
++                }
+             }
+             println!(
+                 "in_place_reads_blended: {name}: native R32Float blend {native_blend}, pass two \
