@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 15:06:29 +0000
+Subject: [PATCH] Runtime: skip the idle long scan below the class bound
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Share::idle already bounds the sum of idle long allocations under the pool lock. Keep the exact long-only sum and victim selection above the limit. Exercise repeated 23.125 MiB and 16 MiB takes, the reserve and spilled retirement on a device-free pool.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 56 +++++++++++++++++++++--
+ 1 file changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..133b5f130d0fa21fdf2e382a520de6d8d715f29d 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2284,6 +2284,11 @@
+     /// is never given a device, and its takes land in them ([`land_for_test`](Self::land_for_test)).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn stock_for_test(&self, class: MemoryClass, count: u64) {
++        self.stock_sized_for_test(class, count, ALLOCATION_LEN);
++    }
++
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    fn stock_sized_for_test(&self, class: MemoryClass, count: u64, len: u64) {
+         use ash::vk::Handle;
+         let mut state = self.lock();
+         for _ in 0..count {
+@@ -2293,12 +2298,12 @@
+                 class,
+                 memory: vk::DeviceMemory::from_raw(id.0),
+                 buffer: vk::Buffer::from_raw(id.0),
+-                address: id.0 * ALLOCATION_LEN,
+-                len: ALLOCATION_LEN,
++                address: id.0 * len,
++                len,
+                 mapping: None,
+                 device_local: true,
+                 spilled: false,
+-                free: Ranges::new(ALLOCATION_LEN),
++                free: Ranges::new(len),
+                 live: 0,
+                 placed: 0,
+                 texture: false,
+@@ -2683,6 +2688,47 @@
+     }
+ }
+ 
++/// Eleven idle 23.125 MiB allocations fit the long bound, even beside a 16 MiB
++/// reserve. Returning the twelfth crosses it. No Vulkan device is involved.
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++#[test]
++fn idle_long_bound_tracks_reuse_and_retirement() {
++    const LONG: u64 = 24_248_320;
++    let class = MemoryClass::Private;
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    let _clock = pool.hold_idle_clock();
++    pool.stock_for_test(class, 1);
++    pool.stock_sized_for_test(class, 12, LONG);
++    let take = |len| pool.land_for_test(class, len).expect("a take that lands");
++    let rule = || pool.rule(&pool.lock(), class, Pass::At(pool.stamp()));
++    let long = take(LONG);
++    let first = long.memory;
++    let unit = take(ALLOCATION_LEN);
++    let reserve = unit.memory;
++    assert_eq!(pool.lock().shares[class.index()].idle, 11 * LONG);
++    assert!(matches!(rule(), Rule::KeepUntil(_)));
++    pool.give_back(unit);
++    assert_eq!(
++        pool.lock().shares[class.index()].idle,
++        11 * LONG + ALLOCATION_LEN
++    );
++    assert!(matches!(rule(), Rule::KeepUntil(_)));
++    pool.give_back(long);
++    assert!(matches!(rule(), Rule::Free(id, Cause::OverBound) if id != first && id != reserve));
++
++    let unit = take(ALLOCATION_LEN);
++    assert_eq!(unit.memory, reserve);
++    let long = take(LONG);
++    assert_eq!(long.memory, first);
++    pool.lock().find(class, reserve).unwrap().spilled = true;
++    pool.give_back(unit);
++    pool.give_back(long);
++    assert!(matches!(rule(), Rule::Free(id, Cause::Spilled) if id == reserve));
++    assert!(pool.land_for_test(class, ALLOCATION_LEN).is_none());
++    pool.lock().take_out(class, reserve).unwrap();
++    assert!(matches!(rule(), Rule::Free(id, Cause::OverBound) if id != first));
++}
++
+ impl State {
+     /// Notes `behind` entries of the queue at `slot` ([`HELD`], [`OWNED`]) waiting behind a
+     /// command buffer committed and not yet submitted, moving the gauge by the difference.
+@@ -2824,6 +2870,10 @@
+     /// Where the idle long allocations of `class`, each longer than [`ALLOCATION_LEN`], hold more
+     /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
+     fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
++        // Idle long allocations are a subset of the class's idle bytes.
++        if self.shares[class.index()].idle <= IDLE_LONG_BYTES {
++            return None;
++        }
+         let idle_long = (self.allocations[class.index()].iter()).filter(|allocation| {
+             allocation.live == 0 && !allocation.retiring && !allocation.unit()
+         });
