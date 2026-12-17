@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 01:18:17 +0000
+Subject: [PATCH] Runtime: share identical pooled image views
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When a pooled image needs both a sampled and a storage view of the same
+colour range, usage, format and type, use one identity view for both
+descriptor elements. Keep ownership explicit so deferred retirement
+destroys exactly the views created. Cube storage still uses a 2D array,
+and swizzled writes keep their descriptor refusal.
+
+Port the original change to iDroid's current metal2vulkan series. Resolve
+the storage handle through Image for descriptor placement and the newer
+converted YCbCr plane store, without changing the latter's filtering,
+layout or level-run ownership. Drawable and surface views remain owned
+separately. No texture-view or bound-element sharing is included.
+
+Carry the original per-device create-count regression. Add a CPU-only
+ownership test for shared versus independently created views, including
+identical raw handle values. Neither test was executed for this port;
+current-head execution is left to CI. Original validation is recorded in
+FengQiuFQ/MapleDroid-Next#113.
+
+Source-commit: 31316bf4e8b7629ca17e6381aa787852b2f05832 (local metal2vulkan)
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ .../src/tests/make_parts.rs                   | 42 +++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 90 +++++++++++++++++--
+ 3 files changed, 124 insertions(+), 9 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..4ab5a7f0f54c8327d9dd3ec3d148ff722b9ae771 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -681,6 +681,7 @@
+     LostWritesPerSample = "lost_writes_per_sample",
+     MakePartsSurface = "make_parts_surface",
+     MakePartsTexture = "make_parts_texture",
++    MakePartsViews = "make_parts_views",
+     MakerAskInWindow = "maker_ask_in_window",
+     MakerSleepsQuiet = "maker_sleeps_quiet",
+     MakerStopInWindow = "maker_stop_in_window",
+diff --git a/crates/metal2vulkan-runtime/src/tests/make_parts.rs b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
+index bccad5c732343dcdaa9c0f5401328d16bd34b980..593f368e831e572f8cbe77f0b1282ee072dafd2a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/make_parts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
+@@ -73,6 +73,48 @@
+         });
+     }
+ 
++    #[test]
++    fn every_device_shares_only_identical_sampled_and_storage_views() {
++        use crate::texture::TextureObject;
++        use crate::{Error, Refusal, StorageMode, TextureSwizzle};
++
++        each_device(Label::MakePartsViews, |name, _, device| {
++            let _grant = device.grant_indices(IndexClass::Texture, 1, 4).unwrap();
++            let counters = device.counters();
++            let mut d =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 64, 64);
++            d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++            d.storage_mode = StorageMode::Private;
++            let check = |d: &TextureDescriptor, index, separate| {
++                let before = counters.metrics().image_view_creates.count;
++                let texture = device.new_texture(d, Some(index)).unwrap();
++                let count = counters.metrics().image_view_creates.count - before;
++                // A device without a direct storage element needs only the sampled view.
++                let stores = texture.object().has_storage_view();
++                let extra = separate && stores;
++                assert_eq!(count, 1 + u64::from(extra), "{name}: {d:?}");
++                stores
++            };
++            let stores = check(&d, 1, false);
++            let mut swapped = d;
++            swapped.swizzle.red = TextureSwizzle::Blue;
++            swapped.swizzle.blue = TextureSwizzle::Red;
++            let before = counters.metrics().image_view_creates.count;
++            assert!(matches!(
++                device.new_texture(&swapped, Some(2)),
++                Err(Error::Refused(Refusal::TextureSwizzleWithWrites))
++            ));
++            assert_eq!(counters.metrics().image_view_creates.count, before);
++            swapped.usage = TextureUsage::SHADER_READ;
++            assert!(!check(&swapped, 2, false), "{name}");
++            d.texture_type = TextureType::Cube;
++            check(&d, 3, true);
++            d.texture_type = TextureType::Type2DArray;
++            d.array_length = 2;
++            assert_eq!(check(&d, 4, false), stores, "{name}");
++        });
++    }
++
+     #[test]
+     fn every_device_times_an_exported_surfaces_make_by_part() {
+         each_device(Label::MakePartsSurface, |name, _, device| {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..b8dbe4e3cfe280d8cda854d482c29e25537ded71 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -694,7 +694,7 @@
+     sampled: Option<vk::ImageView>,
+     /// The view of the storage-texture array's element, where shaders write it and the device
+     /// stores its format through a storage image without a format.
+-    storage: Option<vk::ImageView>,
++    storage: Option<StorageView>,
+     /// The layout the image is in outside a copy, which its elements name.
+     home: vk::ImageLayout,
+     /// A draw may read an attachment of its own pass through a texture over the image (a colour
+@@ -1097,6 +1097,14 @@
+ }
+ 
+ impl Image {
++    fn storage_view(&self) -> Option<vk::ImageView> {
++        match self.storage {
++            Some(StorageView::Sampled) => self.sampled,
++            Some(StorageView::Own(view)) => Some(view),
++            None => None,
++        }
++    }
++
+     /// The resources that alias its memory, where it is an exported surface's plane in place
+     /// (`crate::handed::Aliases`).
+     pub(crate) fn aliases(&self) -> Option<&Arc<Aliases>> {
+@@ -1419,6 +1427,22 @@
+     }
+ }
+ 
++/// One owner per view creation, independent of the handle values a driver returns.
++#[derive(Clone, Copy)]
++enum StorageView {
++    Sampled,
++    Own(vk::ImageView),
++}
++
++impl StorageView {
++    fn owned(self) -> Option<vk::ImageView> {
++        match self {
++            Self::Sampled => None,
++            Self::Own(view) => Some(view),
++        }
++    }
++}
++
+ impl Drop for Image {
+     fn drop(&mut self) {
+         if self.copied_over {
+@@ -1434,7 +1458,7 @@
+                 bytes: self.bytes,
+             },
+             false => Free::Texture {
+-                views: [self.sampled, self.storage],
++                views: [self.sampled, self.storage.and_then(StorageView::owned)],
+                 image: self.image,
+                 backing: self.backing,
+             },
+@@ -2137,7 +2161,7 @@
+             backing: Backing::Drawable,
+             bytes: 0,
+             sampled,
+-            storage,
++            storage: storage.map(StorageView::Own),
+             home,
+             attachment_reads: false,
+             shadowing: None,
+@@ -2669,7 +2693,7 @@
+         // element of its index, and the texture stores nothing a shader writes
+         // (`TextureInner::stores`).
+         let converted = (answered.as_ref()).is_some_and(|a| a.planes.converted.is_some());
+-        let element_storage = storage.filter(|_| !converted);
++        let element_storage = image.storage_view().filter(|_| !converted);
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+         // image as `image` drops.
+         let index = match index {
+@@ -4921,7 +4945,7 @@
+     Backing,
+     u64,
+     Option<vk::ImageView>,
+-    Option<vk::ImageView>,
++    Option<StorageView>,
+ );
+ 
+ /// Why [`make`] made no image.
+@@ -6061,9 +6085,38 @@
+             device.bind_image_memory(image, memory, offset)
+         });
+         bound.map_err(Error::vulkan("vkBindImageMemory"))?;
+-        // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
+         let usage = info.usage;
+-        let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
++        // Both elements name the whole image with the same format and usage. For a colour
++        // view whose channels read themselves, make just the storage view's identity form.
++        // A storage cube views its faces as a 2D array, unlike its sampled view.
++        let (sampled, storage) = if matches!(bind, Bind::Pooled)
++            && plan.storage
++            && usage.contains(vk::ImageUsageFlags::SAMPLED)
++            && storage_view_type(shape.view_type) == shape.view_type
++            && plan.sampled.is_some_and(|(c, aspect)| {
++                use vk::ComponentSwizzle as C;
++                aspect == vk::ImageAspectFlags::COLOR
++                    && [c.r, c.g, c.b, c.a] == [C::R, C::G, C::B, C::A]
++            }) {
++            // SAFETY: the image is bound and takes both views, as in `views` below.
++            let view = unsafe {
++                image_view(
++                    core,
++                    image,
++                    shape.view_type,
++                    plan.format,
++                    vk::ComponentMapping::default(),
++                    whole(vk::ImageAspectFlags::COLOR),
++                    plan.own_views(usage),
++                )
++            }?;
++            self.views.push(view);
++            (Some(view), Some(StorageView::Sampled))
++        } else {
++            // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
++            let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
++            (sampled, storage.map(StorageView::Own))
++        };
+         Ok((image, backing, requirements.size, sampled, storage))
+     }
+ 
+@@ -7044,7 +7097,10 @@
+         }
+         // A converted texture's planes are made for shader writes (`Buffer::new_ycbcr_texture`),
+         // so each image has its storage view.
+-        let views = [inner.imaged().storage, planes.plane.inner.imaged().storage];
++        let views = [
++            inner.imaged().storage_view(),
++            planes.plane.inner.imaged().storage_view(),
++        ];
+         let [Some(luma), Some(chroma)] = views else {
+             return Err(gap());
+         };
+@@ -10682,7 +10738,7 @@
+             backing: made.backing,
+             bytes: made.bytes,
+             sampled,
+-            storage,
++            storage: storage.map(StorageView::Own),
+             home,
+             attachment_reads: looped || shadowing.is_some(),
+             shadowing,
+@@ -10807,3 +10863,19 @@
+ #[cfg(test)]
+ #[path = "tests/sampled_view.rs"]
+ mod sampled_view_tests;
++
++#[cfg(test)]
++mod pooled_view_ownership {
++    use super::StorageView;
++    use ash::vk::{self, Handle};
++
++    #[test]
++    fn a_shared_storage_view_has_no_second_owner() {
++        let sampled = vk::ImageView::from_raw(1);
++        let shared = [Some(sampled), StorageView::Sampled.owned()];
++        assert_eq!(shared.into_iter().flatten().collect::<Vec<_>>(), [sampled]);
++        // Equal raw handles do not turn two independent creations into one owner.
++        let own = [Some(sampled), StorageView::Own(sampled).owned()];
++        assert_eq!(own.into_iter().flatten().collect::<Vec<_>>(), [sampled; 2]);
++    }
++}
