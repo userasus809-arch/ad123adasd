@@ -59,6 +59,7 @@ HOST_TESTS="
   codesigntest
   sysctltest
   framehinttest
+  loaderdyldscantest
   frametracetest
   peerwatchtest
   keventidletest
@@ -188,6 +189,7 @@ if [ -x "$CXX" ]; then
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
+  link_test loaderdyldscantest tests/host/loaderdyldscantest.cpp
   link_test frametracetest tests/host/frametracetest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
@@ -302,6 +304,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sysctltest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/sysctltest.cpp -o build/host/sysctltest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/loaderdyldscantest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/loaderdyldscantest.cpp -o build/host/loaderdyldscantest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

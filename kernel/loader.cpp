@@ -866,12 +866,14 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
-void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+template <bool collect_svc>
+static void rewrite_text(uint64_t addr, uint64_t len, std::vector<uint64_t>* sites) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   // Both opcodes share the top 26 bits: (w & 0xFFFFFFC0) == 0xD53BD040.
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0, i = 0;
+  bool after_svc = false;
 #if defined(__aarch64__)
   const uint32x4_t mask = vdupq_n_u32(0xFFFFFFC0u);
   const uint32x4_t target = vdupq_n_u32(0xD53BD040u);
@@ -880,8 +882,16 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     const uint32x4_t m1 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 4), mask), target);
     const uint32x4_t m2 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 8), mask), target);
     const uint32x4_t m3 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 12), mask), target);
-    const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
-    if (vmaxvq_u32(any) != 0) {
+    uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+    if constexpr (collect_svc) {
+      const uint32x4_t svc = vdupq_n_u32(kSvcInsn);
+      const uint32x4_t s0 = vceqq_u32(vld1q_u32(w + i + 0), svc);
+      const uint32x4_t s1 = vceqq_u32(vld1q_u32(w + i + 4), svc);
+      const uint32x4_t s2 = vceqq_u32(vld1q_u32(w + i + 8), svc);
+      const uint32x4_t s3 = vceqq_u32(vld1q_u32(w + i + 12), svc);
+      any = vorrq_u32(any, vorrq_u32(vorrq_u32(s0, s1), vorrq_u32(s2, s3)));
+    }
+    if (vmaxvq_u32(any) != 0 || (collect_svc && after_svc)) {
       for (uint64_t j = i; j < i + 16; ++j) {
         if ((w[j] & 0xFFFFFFE0u) == 0xD53BD060u) {
           w[j] = 0xAA1203E0u | (w[j] & 31);
@@ -889,6 +899,10 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
         } else if ((w[j] & kMrsTpidrMask) == kMrsTpidrEl0) {
           w[j] = kMovFromXzr | (w[j] & 31);
           ++hits;
+        }
+        if constexpr (collect_svc) {
+          if (after_svc && is_safe_svc_next(w[j])) sites->push_back(addr + (j - 1) * 4);
+          after_svc = w[j] == kSvcInsn;
         }
       }
     }
@@ -902,11 +916,19 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
       w[i] = kMovFromXzr | (w[i] & 31);
       ++hits;
     }
+    if constexpr (collect_svc) {
+      if (after_svc && is_safe_svc_next(w[i])) sites->push_back(addr + (i - 1) * 4);
+      after_svc = w[i] == kSvcInsn;
+    }
   }
   if (hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
   }
+}
+
+void rewrite_tpidrro(uint64_t addr, uint64_t len) {
+  rewrite_text<false>(addr, len, nullptr);
 }
 
 // Look only in mapped dyld data segments. An absent or inconsistent section
@@ -1074,19 +1096,17 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            std::vector<uint64_t> sites;
+            if (filetype == 7 && dyld_tramp)
+              rewrite_text<true>(vmaddr, filesize, &sites);
+            else
+              rewrite_tpidrro(vmaddr, filesize);
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
-              auto* w = reinterpret_cast<uint32_t*>(vmaddr);
-              uint64_t nw = filesize / 4;
-              std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
-              }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
                   emit_svc_trampoline(dyld_tramp, vm::kPage, sites)) {
