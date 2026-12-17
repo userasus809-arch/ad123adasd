@@ -18,6 +18,7 @@ A-single-sample-R32Float-colour-that-cannot-blend-ad.patch
 shaderOutputViewportIndex-leaves-the-floor-PowerVR-s.patch
 R10Unorm_PACKED-and-RG10Unorm_PACKED-compile-pass-re.patch
 Guard-unowned-texture-descriptors-when-the-device-la.patch
+Cache-stream-digest-leaves-without-allocating-an-art.patch
 Allow-non-coherent-host-pointer-imports-on-aarch64-A.patch
 A-Shared-block-whose-host-writes-are-announced-copie.patch
 logicOp-and-dualSrcBlend-leave-the-floor.patch

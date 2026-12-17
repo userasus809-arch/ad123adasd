@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:42:39 +0000
+Subject: [PATCH] Cache: stream digest leaves without allocating an artifact
+ chunk
+
+Even a single scalar used to reserve a 64 KiB chunk. Feed the same
+little-endian encoding to the digest directly, grouping long integer
+sequences in blocks of 32. Leave artifact streaming bounded, and
+compute the digest before returning the pipeline as before.
+
+An absent option and an empty sequence always have the zero node.
+Skip their hash setup, and stop testing a leaf for zero after its
+first nonzero piece. Continue hashing every byte. Check split leaves,
+empty values and integer tails against single-item encodings.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: da1fbfa47d62fb2289613f20c92b5941cea56624 (FengQiuFQ/MapleDroid-Next#120)
+---
+ crates/metal2vulkan/src/cache/codec.rs       | 44 ++++++++++++----
+ crates/metal2vulkan/src/cache/codec/tests.rs | 55 ++++++++++++++++++--
+ crates/metal2vulkan/src/cache/digest.rs      |  2 +-
+ 3 files changed, 88 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 342831c7592b2fccccd41695590bf7ff36074b90..8a50170ae8fc2aa7aa55a209ba4c6aaa7650ee70 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -85,12 +85,17 @@ use super::PipelineKey;
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct Malformed;
+ 
+-/// An append-only byte sink: the whole encoding in `bytes`, or with a `sink`, handed to it a
+-/// chunk at a time (`bytes` holding at most [`CHUNK`] bytes not yet handed over).
++/// An append-only byte sink: the whole encoding in memory, chunks for an
++/// artifact stream, or the raw pieces for a digest.
+ #[derive(Default)]
+ pub(crate) struct Writer<'a> {
+     pub(crate) bytes: Vec<u8>,
+-    sink: Option<&'a mut dyn FnMut(&[u8])>,
++    sink: Option<Sink<'a>>,
++}
++
++enum Sink<'a> {
++    Chunks(&'a mut dyn FnMut(&[u8])),
++    Digest(&'a mut dyn FnMut(&[u8])),
+ }
+ 
+ /// The most bytes a chunked [`Writer`] holds before handing them to its sink.
+@@ -102,20 +107,21 @@ impl<'a> Writer<'a> {
+     pub(crate) fn chunked(sink: &'a mut dyn FnMut(&[u8])) -> Writer<'a> {
+         Writer {
+             bytes: Vec::with_capacity(CHUNK),
+-            sink: Some(sink),
++            sink: Some(Sink::Chunks(sink)),
+         }
+     }
+ 
+     /// Hand the bytes not yet handed over to the sink.
+     pub(crate) fn finish(self) {
+-        if let Some(sink) = self.sink {
++        if let Some(Sink::Chunks(sink)) = self.sink {
+             sink(&self.bytes);
+         }
+     }
+ 
+     fn raw(&mut self, b: &[u8]) {
+         match self.sink.as_mut() {
+-            Some(sink) if self.bytes.len().saturating_add(b.len()) > CHUNK => {
++            Some(Sink::Digest(sink)) => sink(b),
++            Some(Sink::Chunks(sink)) if self.bytes.len().saturating_add(b.len()) > CHUNK => {
+                 sink(&self.bytes);
+                 self.bytes.clear();
+                 if b.len() >= CHUNK {
+@@ -238,13 +244,22 @@ pub(crate) fn encode_chunked<T: Codec>(v: &T, sink: &mut dyn FnMut(&[u8])) {
+ 
+ /// The leaf node of `v`'s whole encoding, streamed.
+ fn leaf<T: Codec>(v: &T) -> Node {
+-    Node::leaf(|sink| encode_chunked(v, sink))
++    // A pipeline has many tiny leaves. Feed their bytes straight to the hash
++    // instead of reserving a full artifact chunk for each of them.
++    Node::leaf(|sink| {
++        v.put(&mut Writer {
++            bytes: Vec::new(),
++            sink: Some(Sink::Digest(sink)),
++        });
++    })
+ }
+ 
+ /// The node of a sequence `whole` of `items`: the leaf of its encoding when the items are leaves,
+ /// else the sequence of their nodes.
+ fn sequence<C: Codec, T: Codec>(whole: &C, items: &[T]) -> Node {
+-    if T::LEAF {
++    if items.is_empty() {
++        Node::ZERO
++    } else if T::LEAF {
+         leaf(whole)
+     } else {
+         Node::sequence(items.iter().map(Codec::digest))
+@@ -279,6 +294,17 @@ macro_rules! codec_int {
+             fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
+                 Ok(<$t>::from_le_bytes(r.array()?))
+             }
++            // Hand the writer blocks of words rather than checking its chunk boundary
++            // for each word of a module. Keep the encoding little-endian on every host.
++            fn put_items(items: &[Self], w: &mut Writer) {
++                let (blocks, tail) = items.as_chunks::<32>();
++                for block in blocks {
++                    w.raw(block.map(Self::to_le_bytes).as_flattened());
++                }
++                for item in tail {
++                    item.put(w);
++                }
++            }
+             // A module's words are most of an artifact's bytes: taken in one step, not an
+             // item at a time.
+             fn get_items(r: &mut Reader<'_>, n: usize) -> Result<Vec<Self>, Malformed> {
+@@ -427,8 +453,8 @@ impl<T: Codec> Codec for Option<T> {
+     const LEAF: bool = T::LEAF;
+     fn digest(&self) -> Node {
+         match self {
+-            _ if T::LEAF => leaf(self),
+             None => Node::ZERO,
++            Some(_) if T::LEAF => leaf(self),
+             Some(v) => Node::some(v.digest()),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/cache/codec/tests.rs b/crates/metal2vulkan/src/cache/codec/tests.rs
+index 89980975bc1c24a4197e02ac36ab077aaf987563..6c4adb78a8a9510770bef9a513563b74f8cff7e9 100644
+--- a/crates/metal2vulkan/src/cache/codec/tests.rs
++++ b/crates/metal2vulkan/src/cache/codec/tests.rs
+@@ -215,9 +215,9 @@ fn variants_are_named_not_numbered() {
+     assert_ne!(Stage::Vertex.digest(), Stage::Fragment.digest());
+ }
+ 
+-/// A sequence or option of leaves is the leaf of its encoding (not one hash per item), streamed in
+-/// chunks as `encode_chunked` writes it; a sequence of structs is the sequence of their nodes, and
+-/// a map the sequence of its entries.
++/// A sequence or option of leaves is the leaf of its encoding (not one hash per item), independent of
++/// chunking; a sequence of structs is the sequence of their nodes, and a map the sequence
++/// of its entries.
+ #[test]
+ fn leaves_are_their_whole_encoding() {
+     let words: Arc<[u32]> = (0..(3 * CHUNK as u32)).collect();
+@@ -305,3 +305,52 @@ fn integer_sequences_decode_item_for_item() {
+     check::<i32>(vec![i32::MIN, -1, 0, i32::MAX]);
+     check::<i64>(vec![i64::MIN, -2, i64::MAX]);
+ }
++
++#[test]
++fn integer_blocks_match_single_items_across_chunk_boundaries() {
++    fn check<T: Codec>(items: Vec<T>) {
++        let mut single = Writer::default();
++        single.count(items.len());
++        for item in &items {
++            item.put(&mut single);
++        }
++        assert_eq!(encode(&items), single.bytes);
++        let mut streamed = Vec::new();
++        encode_chunked(&items, &mut |chunk| {
++            assert!(chunk.len() <= CHUNK);
++            streamed.extend_from_slice(chunk);
++        });
++        assert_eq!(streamed, single.bytes);
++        assert_eq!(items.digest(), Node::leaf(|sink| sink(&single.bytes)));
++    }
++    for n in [0, 1, 31, 32, 33, CHUNK / 4 - 1, CHUNK / 4, CHUNK + 3] {
++        check((0..n).map(|i| (i as u16).wrapping_mul(0x0103)).collect());
++        check(
++            (0..n)
++                .map(|i| (i as u32).wrapping_mul(0x9e37_79b9))
++                .collect(),
++        );
++        check((0..n).map(|i| u64::MAX - i as u64).collect());
++        check((0..n).map(|i| i32::MIN + i as i32).collect());
++        check((0..n).map(|i| i64::MAX - i as i64).collect());
++    }
++}
++
++/// A nonzero piece anywhere matters even if the preceding or final pieces are zero.
++#[test]
++fn streamed_digest_matches_one_update() {
++    fn check<T: Codec>(v: T) {
++        let bytes = encode(&v);
++        assert_eq!(v.digest(), Node::leaf(|sink| sink(&bytes)));
++    }
++    check((0u32, [0u32; 4]));
++    check([0u32, 1, 0]);
++    check([0.0f32, -0.0, f32::from_bits(0x7fc0_0001)]);
++    check(None::<Option<String>>);
++    check(Vec::<u32>::new());
++    assert!(Vec::<Item>::new().digest().is_zero());
++    assert!(Option::<Item>::None.digest().is_zero());
++    assert!(!Some(Vec::<u32>::new()).digest().is_zero());
++    check(Some((String::new(), "x".repeat(CHUNK + 1))));
++    check((Arc::<[u8]>::from(vec![0; CHUNK + 1]), false));
++}
+diff --git a/crates/metal2vulkan/src/cache/digest.rs b/crates/metal2vulkan/src/cache/digest.rs
+index 3ad5e029cb6166815a7bc844d8c7a70c0553ddb9..91ea8449de1715859f5da666d62d3fe8c0a3f473 100644
+--- a/crates/metal2vulkan/src/cache/digest.rs
++++ b/crates/metal2vulkan/src/cache/digest.rs
+@@ -107,7 +107,7 @@ impl Node {
+         let mut h = hasher(Form::Leaf);
+         let mut zero = true;
+         write(&mut |bytes: &[u8]| {
+-            zero &= bytes.iter().all(|&b| b == 0);
++            zero = zero && bytes.iter().all(|&b| b == 0);
+             h.update(bytes);
+         });
+         if zero {
