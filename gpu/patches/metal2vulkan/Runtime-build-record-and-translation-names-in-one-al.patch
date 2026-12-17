@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:42:38 +0000
+Subject: [PATCH] Runtime: build record and translation names in one allocation
+
+Build the directory and the full lowercase hexadecimal key together.
+This avoids a formatted string per byte on every remaining disk
+lookup. Keep the existing filenames and test all byte values.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: da1fbfa47d62fb2289613f20c92b5941cea56624 (FengQiuFQ/MapleDroid-Next#120)
+---
+ crates/metal2vulkan-runtime/src/cache.rs       | 17 +++++++++++++++--
+ crates/metal2vulkan-runtime/src/tests/cache.rs | 13 +++++++++++++
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 86873d268ab6108a11626bc37f5f4d4601b00d67..2e6a164d1fef80b89e37ef9f119f86fc08d39246 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -856,6 +856,19 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
+     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+ }
+ 
++/// A translation or render record's relative path, including the entire lowercase key.
++fn keyed_file(dir: &str, key: &[u8]) -> String {
++    const HEX: &[u8; 16] = b"0123456789abcdef";
++    let mut file = String::with_capacity(dir.len() + 1 + 2 * key.len());
++    file.push_str(dir);
++    file.push('/');
++    for &byte in key {
++        file.push(HEX[usize::from(byte >> 4)] as char);
++        file.push(HEX[usize::from(byte & 15)] as char);
++    }
++    file
++}
++
+ /// The pipeline cache header `data` begins with, the device's `vkGetPipelineCacheData` of an empty
+ /// cache: its first 32 bytes, where they are a `VkPipelineCacheHeaderVersionOne`, whose size field
+ /// says 32 or more and whose version field says one (both least significant byte first, whatever
+@@ -1565,13 +1578,13 @@ impl Caches {
+     }
+ 
+     pub(crate) fn translation_file(key: &[u8]) -> String {
+-        format!("{TRANSLATIONS}/{}", hex(key))
++        keyed_file(TRANSLATIONS, key)
+     }
+ 
+     /// The file, under a generation, of the record of the render content of descriptor key digest
+     /// `content`.
+     pub(crate) fn record_file(content: &Hash256) -> String {
+-        format!("{RENDERS}/{}", hex(content))
++        keyed_file(RENDERS, content)
+     }
+ 
+     /// The lowerings the record of the render content of descriptor key digest `content` names,
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..64f9ca3783cd499fc95ee02f1e1e38ffac4522f9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -77,6 +77,19 @@ fn digest(n: u32) -> [u8; 32] {
+     digest
+ }
+ 
++#[test]
++fn cache_files_keep_every_lowercase_digit_of_the_key() {
++    for first in 0..=u8::MAX {
++        let key: [u8; 32] = std::array::from_fn(|i| first.wrapping_add(i as u8));
++        let hex = crate::cache::hex(&key);
++        assert_eq!(
++            Caches::translation_file(&key),
++            format!("translations/{hex}")
++        );
++        assert_eq!(Caches::record_file(&key), format!("renders/{hex}"));
++    }
++}
++
+ /// The record of a render content of descriptor key `n`'s, as its file and its bytes.
+ fn record_of(n: u32) -> (String, Vec<u8>) {
+     let lowerings = Lowerings {
