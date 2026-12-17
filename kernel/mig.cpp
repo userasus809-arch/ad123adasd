@@ -1578,13 +1578,62 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
       return 0;
     }
+    case gen::MIG_task_policy_get: {
+      // (flavor, count, get_default) -> policy_info[count], get_default
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 12) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4), get_default = arg<uint32_t>(rq, 8);
+      int32_t role = 0;
+      if ((kind != Kobj::kTask && kind != Kobj::kTaskName) ||
+          !proc::task_role_of_pid(rq.kobj_pid, &role)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t cnt;
+      uint32_t info[2] = {};
+      switch (flavor) {
+        case 1: cnt = 1; info[0] = get_default ? 0 : static_cast<uint32_t>(role); break;  // TASK_CATEGORY_POLICY
+        case 8: case 9: cnt = 2; break;  // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
+        default: cnt = 0; break;
+      }
+      if (!cnt || want < cnt) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t reply[4] = {cnt};
+      memcpy(reply + 1, info, 4 * cnt);
+      reply[1 + cnt] = get_default;
+      n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
+      return 0;
+    }
+    case gen::MIG_task_policy_set: {
+      // (flavor, count, policy_info[count]): only the role is kept
+      uint32_t cnt = rq.data_size >= 8 ? arg<uint32_t>(rq, 4) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (arg<uint32_t>(rq, 0) == 1 && cnt >= 1 && kind == Kobj::kTask) {  // TASK_CATEGORY_POLICY
+        int32_t role = arg<int32_t>(rq, 8);
+        // XNU rejects a task setting its own category outside macOS.
+        if ((!identity::mac() && rq.kobj_pid == proc::self_pid()) || role < 1 || role > 7) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        if (role == 1 || role == 2 || role == 7)  // FOREGROUND, BACKGROUND, DEFAULT
+          proc::set_task_role_of_pid(rq.kobj_pid, role);
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     default:
       break;
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
