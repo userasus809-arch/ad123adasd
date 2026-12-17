@@ -191,6 +191,7 @@ struct Task {
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   bool fileports_pending;       // another task released a fileport we hold
+  bool timers_changed;          // another process inserted a timer receive right
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   uint32_t recv_ports;          // live Kind::kNormal ports with recv_task == this task (incoming transfers may exceed kMaxTaskRecvPorts)
@@ -355,6 +356,8 @@ void set_recv_task(Port& p, int32_t new_task) {
     if (new_task >= 0 && new_task < kMaxTasks)
       g->tasks[new_task].recv_ports++;
   }
+  if (p.kind == Kind::kTimer && new_task >= 0 && new_task < kMaxTasks && new_task != g_task)
+    g->tasks[new_task].timers_changed = true;
   p.recv_task = new_task;
 }
 
@@ -1048,21 +1051,29 @@ void kill_port(uint32_t id, bool wake_self) {
 // This process's timer ports, by id: the timer thread looks at these and not at the whole
 // port table, which it would walk with the lock held at every arming (a run loop arms
 // its timer at every turn; the table is megabytes). Under g->lock. A port that ended, or
-// that is another's by now, leaves the list when the thread next meets it. On overflow
-// the next scan walks the table and rebuilds the list if the live timers fit again.
+// that is another's by now, leaves the list when the thread next meets it. Overflow
+// scans only candidates and compacts when they fit again. A foreign insertion
+// invalidates this private cache through the shared task; its next scan resyncs once.
 constexpr uint32_t kTimerList = 256;
 constexpr uint32_t kRebuildTimers = kTimerList + 1;
 uint32_t g_timers[kTimerList];
 uint32_t g_ntimers = 0;
 bool g_timers_by_id = false;
+uint64_t g_timer_bits[(kMaxPorts + 63) / 64];  // Candidate ids, used only while rebuilding.
 
 void track_timer(uint32_t id) {
-  // After overflow, retain the table order for simultaneous expiries. Rebuild
-  // rather than append when a recycled or transferred ID arrives out of order.
-  if (g_ntimers < kTimerList && (!g_timers_by_id || !g_ntimers || g_timers[g_ntimers - 1] < id))
+  // Preserve table order after compaction, including recycled/transferred lower ids.
+  if (g_ntimers < kTimerList && (!g_timers_by_id || !g_ntimers || g_timers[g_ntimers - 1] < id)) {
     g_timers[g_ntimers++] = id;
-  else
+    return;
+  }
+  auto mark = [](uint32_t p) { g_timer_bits[p / 64] |= 1ull << (p % 64); };
+  if (g_ntimers != kRebuildTimers) {
+    memset(g_timer_bits, 0, sizeof g_timer_bits);
+    for (uint32_t k = 0; k < g_ntimers; ++k) mark(g_timers[k]);
     g_ntimers = kRebuildTimers;
+  }
+  mark(id);
 }
 
 // Inserts a right to port `id` into task t; returns the name.
@@ -1731,15 +1742,37 @@ void* timer_main(void*) {
     {
       IpcHold h;
       uint64_t now = commpage::absolute_time();
+      if (g_ntimers == kRebuildTimers && g->tasks[g_task].timers_changed) {
+        g->tasks[g_task].timers_changed = false;
+        g_ntimers = 0;
+        g_timers_by_id = true;
+        for (uint32_t id = 1; id < g->port_hi; ++id) {
+          const Port& p = g->ports[id];
+          if (p.used && p.kind == Kind::kTimer && p.recv_task == g_task) track_timer(id);
+        }
+      }
       const bool rebuild = g_ntimers == kRebuildTimers;
       if (rebuild) g_timers_by_id = true;
-      const uint32_t count = rebuild ? g->port_hi - 1 : g_ntimers;
       uint32_t kept = 0;
-      for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t id = rebuild ? k + 1 : g_timers[k];
-        if (!timer_look(id, now, &next)) continue;
-        if (kept < kTimerList) g_timers[kept] = id;
-        ++kept;
+      if (rebuild) {
+        for (uint32_t word = 0; word < (g->port_hi + 63) / 64; ++word) {
+          for (uint64_t bits = g_timer_bits[word]; bits; bits &= bits - 1) {
+            const uint32_t bit = __builtin_ctzll(bits);
+            const uint32_t id = 64 * word + bit;
+            if (!timer_look(id, now, &next)) {
+              g_timer_bits[word] &= ~(1ull << bit);
+              continue;
+            }
+            if (kept < kTimerList) g_timers[kept] = id;
+            ++kept;
+          }
+        }
+      } else {
+        for (uint32_t k = 0; k < g_ntimers; ++k) {
+          const uint32_t id = g_timers[k];
+          if (!timer_look(id, now, &next)) continue;
+          g_timers[kept++] = id;
+        }
       }
       g_ntimers = kept > kTimerList ? kRebuildTimers : kept;
       g_timer_next_deadline = next;
@@ -1753,7 +1786,7 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (has_next) {
-      // The scan above (the whole port table on overflow) or preemption may have taken
+      // The candidate scan or preemption may have taken
       // time: sleep only for what is left now, and look again at once if nothing is.
       uint64_t now = commpage::absolute_time();
       if (next <= now) continue;
@@ -2989,8 +3022,8 @@ int port_insert_right_self(uint32_t name, uint32_t poly, uint32_t disposition) {
 // XNU destroys it: KERN_RIGHT_EXISTS when the port has another name there, KERN_NAME_EXISTS
 // when the name is another's, KERN_NO_SPACE past the table. A name this table cannot hold at
 // all (not of the form index << 8 | 3, or a fixed one) is refused before anything is taken.
-// An mk_timer's receive right goes into the other task's space but not into its process's
-// timer list (g_timers is that process's): it is listed there when that task arms it.
+// An mk_timer's receive right invalidates the receiver's private timer candidates
+// through shared task state; its next scan discovers even an already-armed timer.
 int port_insert_right_into(int t, uint32_t name, uint32_t poly, uint32_t disposition) {
   if (!name || name == kDead) return 18;                // KERN_INVALID_VALUE
   if (disposition < 16 || disposition > 21) return 17;  // KERN_INVALID_RIGHT, as XNU answers
@@ -3550,8 +3583,10 @@ int mk_timer_arm(uint32_t name, uint64_t deadline) {
     // A timer whose receive right another task put into this one's space (mach_port_insert_right)
     // is not in this process's list yet.
     if (g->ports[e->port].recv_task == g_task) {
-      bool listed = g_ntimers == kRebuildTimers;
-      for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
+      bool listed = g_ntimers == kRebuildTimers &&
+                    (g_timer_bits[e->port / 64] & (1ull << (e->port % 64)));
+      if (g_ntimers != kRebuildTimers)
+        for (uint32_t k = 0; k < g_ntimers && !listed; ++k) listed = g_timers[k] == e->port;
       if (!listed) track_timer(e->port);
     }
     g->ports[e->port].deadline = deadline;

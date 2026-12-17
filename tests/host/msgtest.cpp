@@ -469,7 +469,128 @@ static void blocked_receiver_round_trip() {
   cleanup(pid);
 }
 
-int main() {
+// A real second process owns the overflowing list, so the sender cannot update
+// its private bitmap. The local expiry is the barrier for its next complete scan.
+static bool transferred_timer_overflow() {
+  pid_t coordinator = fork();
+  if (coordinator < 0) return false;
+  if (!coordinator) {
+    alarm(10);
+    shm::init();
+    ipc::init(static_cast<int32_t>(getpid()));
+    constexpr uint64_t now = 24000000;
+    constexpr uint32_t inserted = 0xff0003;
+    const int receiver = ipc::task_create_for_spawn(7722, ipc::current_task());
+    const uint32_t task = ipc::task_port_name(receiver);
+    int ready[2], go[2];
+    if (receiver < 0 || !task || pipe(ready) || pipe(go)) _exit(2);
+    pid_t child = fork();
+    if (child < 0) _exit(3);
+    if (!child) {
+      alarm(8);
+      ipc::become_task(receiver);
+      g_test_abs_time.store(now);
+      uint32_t timers[257];
+      for (auto& timer : timers) timer = ipc::mk_timer_create();
+      auto receive = [](uint32_t port) {
+        uint8_t bytes[128]{};
+        trap::Ctx ctx{};
+        ipc::MsgArgs a{};
+        a.options = 2 | 0x100;
+        a.buf = reinterpret_cast<uint64_t>(bytes);
+        a.rcv_size = sizeof bytes;
+        a.rcv_name = port;
+        a.timeout_ms = 1000;
+        return ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS;
+      };
+      if (ipc::mk_timer_arm(timers[256], now) || !receive(timers[256]) ||
+          write(ready[1], "r", 1) != 1) _exit(4);
+      char byte;
+      if (read(go[0], &byte, 1) != 1) _exit(5);
+      g_test_abs_time.store(2 * now);
+      if (ipc::mk_timer_arm(timers[256], 2 * now) || !receive(timers[256])) _exit(6);
+      const bool delivered = receive(inserted) && !ipc::peek(inserted, nullptr);
+      _exit(delivered ? 0 : 7);
+    }
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) _exit(8);
+    g_test_abs_time.store(now);
+    const uint32_t timer = ipc::mk_timer_create();
+    if (ipc::mk_timer_arm(timer, 2 * now) ||
+        ipc::port_insert_right_task(task, inserted, timer, 16 /*MOVE_RECEIVE*/) ||
+        write(go[1], "g", 1) != 1) _exit(9);
+    int status = 0;
+    const bool ok = waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+    _exit(ok ? 0 : 10);
+  }
+  int status = 0;
+  return waitpid(coordinator, &status, 0) == coordinator && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+// Before overflow, preserve local registration order even when an incoming
+// timer's internal ID is lower. Observe actual expiry enqueue order via the
+// real watcher, rather than the independent port-set member scan order.
+static bool transferred_timer_order() {
+  pid_t coordinator = fork();
+  if (coordinator < 0) return false;
+  if (!coordinator) {
+    alarm(10);
+    shm::init();
+    ipc::init(static_cast<int32_t>(getpid()));
+    const uint32_t remote = ipc::mk_timer_create();
+    const int receiver = ipc::task_create_for_spawn(7723, ipc::current_task());
+    const uint32_t task = ipc::task_port_name(receiver);
+    constexpr uint32_t imported = 0xfe0003;
+    int ready[2], go[2];
+    if (!remote || receiver < 0 || !task || pipe(ready) || pipe(go)) _exit(2);
+    pid_t child = fork();
+    if (child < 0) _exit(3);
+    if (!child) {
+      alarm(8);
+      ipc::become_task(receiver);
+      const uint32_t local = ipc::mk_timer_create(), trigger = ipc::mk_timer_create();
+      static std::atomic<int> count{0};
+      static uint64_t order[2];
+      ipc::set_ready_batch_hook([](const uint64_t* cookies, int n) {
+        for (int i = 0; i < n; ++i) {
+          const int k = count.load();
+          if (k < 2) order[k] = cookies[i];
+          count.store(k + 1, std::memory_order_release);
+        }
+      });
+      ipc::set_ready_hook(local, [](uint64_t) {}, 1);
+      if (write(ready[1], "r", 1) != 1) _exit(4);
+      char byte;
+      if (read(go[0], &byte, 1) != 1) _exit(5);
+      ipc::set_ready_hook(imported, [](uint64_t) {}, 2);
+      constexpr uint64_t deadline = 24000000ull * 1000;
+      if (ipc::mk_timer_arm(local, deadline) || ipc::mk_timer_arm(imported, deadline)) _exit(6);
+      g_test_abs_time.store(deadline);
+      if (ipc::mk_timer_arm(trigger, deadline)) _exit(7);
+      for (int i = 0; i < 500 && count.load(std::memory_order_acquire) < 2; ++i) usleep(2000);
+      _exit(count.load(std::memory_order_acquire) == 2 && order[0] == 1 && order[1] == 2 ? 0 : 8);
+    }
+    char byte;
+    if (read(ready[0], &byte, 1) != 1 ||
+        ipc::port_insert_right_task(task, imported, remote, 16) || write(go[1], "g", 1) != 1) _exit(9);
+    int status = 0;
+    _exit(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 10);
+  }
+  int status = 0;
+  return waitpid(coordinator, &status, 0) == coordinator && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--transferred-timer-order-only")) {
+    check(transferred_timer_order(), "remote timer insertion preserves pre-overflow expiry order");
+    return failures ? 1 : 0;
+  }
+  check(transferred_timer_order(), "remote timer insertion preserves pre-overflow expiry order");
+  if (argc == 2 && !strcmp(argv[1], "--transferred-timer-only")) {
+    check(transferred_timer_overflow(), "armed cross-task timer fires after overflow without rearming");
+    return failures ? 1 : 0;
+  }
+  check(transferred_timer_overflow(), "armed cross-task timer fires after overflow without rearming");
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
   blocked_receiver_wakes();
@@ -2537,6 +2658,31 @@ int main() {
           "xname: MACH_PORT_NULL as the task is MACH_SEND_INVALID_DEST");
     ipc::become_task(me);
     ipc::task_destroy(broker, bpid);
+  }
+
+  // Fill the small timer list twice. An unarmed survivor must still be
+  // delivered after the overflow scan compacts back to the small list.
+  {
+    auto fire = [](uint32_t name) {
+      if (ipc::mk_timer_arm(name, commpage::absolute_time())) return false;
+      uint32_t size = 0;
+      for (int i = 0; i < 100 && !ipc::peek(name, &size); ++i) usleep(5000);
+      uint8_t buf[128];
+      return !ipc::receive_into(name, 2, reinterpret_cast<uint64_t>(buf), sizeof buf, &size) &&
+             !ipc::peek(name, &size);
+    };
+    uint32_t first = ipc::mk_timer_create();
+    for (int round = 0; round < 2; ++round) {
+      uint32_t burst[256];
+      for (auto& t : burst) t = ipc::mk_timer_create();
+      check(fire(burst[255]), "timer beyond short list fires once");
+      check(fire(first), "first timer survives overflow");
+      for (int i = 0; i < 255; ++i) ipc::mk_timer_destroy(burst[i]);
+      check(fire(burst[255]), "last timer survives compaction");
+      check(fire(first), "unarmed survivor can be rearmed");
+      ipc::mk_timer_destroy(burst[255]);
+    }
+    ipc::mk_timer_destroy(first);
   }
 
   if (failures) {
