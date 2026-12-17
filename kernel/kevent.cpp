@@ -2378,6 +2378,13 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     }
     futex_call(&g_kqs[kq].seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
     g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
+    // thread_terminate has interrupted the wait: the thread ends without taking events.
+    if (thread_ending()) {
+      KevHold h;
+      --g_kqs[kq].active_refs;
+      try_reclaim_closed_kq(kq);
+      return trap::Sys::fail(d::EINTR_);
+    }
   }
 }
 

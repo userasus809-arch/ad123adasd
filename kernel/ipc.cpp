@@ -1558,6 +1558,12 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
   // now, the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
   uint32_t slept_on = 0, slept_gen = 0, slept_moves = 0;
   while (true) {
+    // thread_terminate has interrupted the wait (kTerminateSignal): the thread ends without
+    // taking a message, which stays for another receiver, as XNU's aborted wait leaves it.
+    if (thread_ending()) {
+      if (out_more) *out_more = false;
+      return MACH_RCV_INTERRUPTED;
+    }
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
@@ -2244,6 +2250,16 @@ void kobject_destroy(uint32_t name) {
   Port& p = g->ports[e->port];
   if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kThread || p.owner_task != g_task) return;
   kill_port(e->port);
+}
+
+void kobject_destroy_key(uint64_t key) {
+  if (!key) return;
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  if (!id) return;
+  Port& p = g->ports[id];
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kThread || p.owner_task != g_task) return;
+  kill_port(id);
 }
 
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {

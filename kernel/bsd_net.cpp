@@ -129,6 +129,8 @@ struct SocketMeta {
   std::atomic<bool> is_icmp_v4{false};
   std::atomic<bool> is_icmp_v6{false};
   std::atomic<bool> hdrincl{false};
+  // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
+  std::atomic<int32_t> buf_size[2]{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -2559,6 +2561,33 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
 }
 
+// SO_SNDBUF and SO_RCVBUF. XNU keeps the size asked for, at most kern.ipc.maxsockbuf
+// (d::kSbMax), and reads it back; it refuses a size below 1. Linux doubles what it is given
+// (its bookkeeping) within net.core.[rw]mem_max and reads that back, so the sizes set are kept
+// in the socket's SocketMeta, which its duplicates share and its close drops. A size never set
+// here (or on a socket received from another process) reads as the host's. The setter takes
+// the SocketMeta before the host call and records into it only if the descriptor still has it
+// after: a close and a new socket on the number meanwhile never get the old socket's size.
+Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
+  const int which = opt == SO_RCVBUF;
+  int value = 0;
+  if (get) {
+    socklen_t n = sizeof value;
+    if (getsockopt(fd, SOL_SOCKET, opt, &value, &n)) return Sys::fail(d::err(errno));
+    if (auto m = socket_meta(fd, false))
+      if (int32_t asked = m->buf_size[which].load(std::memory_order_relaxed)) value = asked;
+    return option_result(a, value);
+  }
+  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+  if (value < 1) return Sys::fail(d::EINVAL_);
+  value = std::min(value, d::kSbMax);
+  auto m = socket_meta(fd, true);
+  if (setsockopt(fd, SOL_SOCKET, opt, &value, sizeof value)) return Sys::fail(d::err(errno));
+  if (m && socket_meta(fd, false) == m) m->buf_size[which].store(value, std::memory_order_relaxed);
+  return Sys::ok();
+}
+
 // Network.framework asks for both Darwin TCP_CONNECTION_INFO and TCP_INFO. They
 // describe the same connection, but even their first four bytes differ. Layouts:
 // XNU bsd/netinet/{tcp.h,tcp_private.h} (Darwin 27). Leave unavailable counters
@@ -2893,8 +2922,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoLinger: case kSoLingerSec: return socket_linger(fd, a, get, opt == kSoLinger);
       case kSoOobInline: opt = SO_OOBINLINE; break;
       case kSoReusePort: return reuse_socket_option(fd, a, get, true);
-      case kSoSndBuf: opt = SO_SNDBUF; break;
-      case kSoRcvBuf: opt = SO_RCVBUF; break;
+      case kSoSndBuf: return socket_buffer(fd, a, get, SO_SNDBUF);
+      case kSoRcvBuf: return socket_buffer(fd, a, get, SO_RCVBUF);
       case kSoSndLowat: opt = SO_SNDLOWAT; break;
       case kSoRcvLowat: opt = SO_RCVLOWAT; break;
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;

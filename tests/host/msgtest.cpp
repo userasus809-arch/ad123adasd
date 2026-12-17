@@ -29,6 +29,8 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;

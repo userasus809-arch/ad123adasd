@@ -810,6 +810,50 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.ool_ports(names, count, MACH_MSG_TYPE_MOVE_SEND, &count, 4);
       return 0;
     }
+    case gen::MIG_thread_create_running_from_user: {
+      // (flavor, new_stateCnt, new_state[new_stateCnt]) -> child_act. A thread of no pthread,
+      // started at the state given: Netflix's NFWebCrypto obfuscation runtime makes one to read
+      // a socket option with and thread_terminate's it, and derives the key of its strings from
+      // what was read. XNU takes ARM_THREAD_STATE64, or ARM_THREAD_STATE carrying it after its
+      // arm_state_hdr; any other flavor or a short count is KERN_INVALID_ARGUMENT.
+      if (kind != Kobj::kTask) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        ILOG(kMissing, "thread_create_running in another task");
+        n = r.simple(5 /*KERN_FAILURE*/);
+        return 0;
+      }
+      uint32_t flavor = rq.data_size >= 8 ? arg<uint32_t>(rq, 0) : 0;
+      uint32_t count = rq.data_size >= 8 ? arg<uint32_t>(rq, 4) : 0;
+      if (count > 1296 || rq.data_size < 8 + 4ull * count) {  // THREAD_STATE_MAX
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      constexpr uint32_t kWords = sizeof(threads::GuestState) / 4;  // ARM_THREAD_STATE64_COUNT
+      uint32_t head = flavor == 1 ? 2 : 0;
+      if ((flavor != 6 && flavor != 1) || count < head + kWords ||
+          (head && (arg<uint32_t>(rq, 8) != 6 || arg<uint32_t>(rq, 12) != kWords))) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      threads::GuestState st;
+      memcpy(&st, rq.data + 8 + 4 * head, sizeof st);
+      uint32_t name = ipc::kobject_port(Kobj::kThread, 0);
+      if (int err = threads::spawn_state(st, name)) {
+        logf("ikernel: thread_create_running: %s", strerror(err));
+        ipc::kobject_destroy(name);
+        ipc::port_deallocate(name);
+        n = r.simple(6 /*KERN_RESOURCE_SHORTAGE*/);
+        return 0;
+      }
+      ILOG(kTrap, "  thread_create_running: port %#x pc %#llx sp %#llx", name,
+           (unsigned long long)st.pc, (unsigned long long)st.sp);
+      uint32_t disp = MACH_MSG_TYPE_MOVE_SEND;
+      n = r.ports(&name, &disp, 1);
+      return 0;
+    }
     case gen::MIG_task_info_from_user: {
       // task_info's simple request carries exactly flavor and output capacity after NDR.
       if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8) {
@@ -1497,6 +1541,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_resume:
       n = r.simple(thread_resume_port(rq.remote));
       return 0;
+    case gen::MIG_thread_terminate: {  // how thread_create_running's threads end
+      n = r.simple(kind == Kobj::kThread ? thread_terminate_port(rq.remote) : KERN_INVALID_ARGUMENT);
+      // The libsystem stub moves the send right in (thread_act_consume_ref_t): XNU's copyin
+      // takes it from the caller's space, whatever the answer. A stub that copies it (an
+      // app's own) keeps it, a dead name once the thread has ended.
+      if ((rq.bits & 0x1f) == 17 /*MACH_MSG_TYPE_MOVE_SEND*/) ipc::port_deallocate(rq.remote);
+      return 0;
+    }
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
