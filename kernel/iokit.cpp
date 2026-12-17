@@ -973,6 +973,21 @@ void sync_display_timing() {
   const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
   for (auto& n : g_nodes) {
     if (n.cls != "IOMobileFramebufferShim") continue;
+    if (hz) {
+      // Refresh attributes are intervals, not Hz: 32.32 seconds and guest Mach ticks.
+      // Publish them even on the phone, whose shim has no TimingElements. The virtual
+      // panel has one boot-time beat; do not advertise an adaptive refresh range.
+      Value refresh;
+      const uint64_t fixed = (uint64_t{1} << 32) / hz;
+      const uint64_t ticks = commpage::kFrequency / hz;
+      set_prop(refresh, "displayMinRefreshInterval", make_num(fixed));
+      set_prop(refresh, "displayMaxRefreshInterval", make_num(fixed));
+      set_prop(refresh, "displayMinRefreshIntervalMachTime", make_num(ticks));
+      set_prop(refresh, "displayMaxRefreshIntervalMachTime", make_num(ticks));
+      set_prop(refresh, "displayRefreshStep", make_num(0));
+      set_prop(refresh, "displayRefreshStepMachTime", make_num(0));
+      set_prop(n.props, "IOMFBDisplayRefresh", std::move(refresh));
+    }
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
@@ -1005,7 +1020,6 @@ void sync_display_timing() {
         set_prop(*va, "SyncRate", make_num(rate16, 32));
         set_prop(*va, "PreciseSyncRate", make_num(rate16, 32));
       }
-      set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
     }
     if (identity::mac()) {
       Value layers;
