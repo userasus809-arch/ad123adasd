@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Mon, 14 Dec 2026 15:00:12 +0000
+Subject: [PATCH] runtime: reuse the render pass lookup key on restart
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Keep lazy restart creation via OnceLock. After the begin, framebuffer
+and optional discard lookups, change the temporary key to its restart
+loads. Retain it only for a different restart shape. No new Vulkan
+object is created until an actual restart. Preserve resolve loads.
+
+Exercise separate cached keys, holes, a second plane, the unchanged
+case and an idempotent restart.
+
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+
+Adapt the optional final-store key to the current DiscardMask and allow_discard
+API. Keep that key's original loads before reusing the restart key.
+
+Upstream-Status: Pending
+iDroid: 1616547030de9a8d48827bd61a33d000481088b3 (FengQiuFQ/MapleDroid-Next#115)
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ .../metal2vulkan-runtime/src/render_pass.rs   | 59 ++++++++++---------
+ .../src/tests/render_pass.rs                  | 23 ++++++++
+ 2 files changed, 55 insertions(+), 27 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 92256fcb157161d5eeffc639dca91153ddbd62f8..aa82053ba8e26f1462ec1cc12c839a84e8f22b08 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -214,21 +214,19 @@ impl Shape {
+         shape
+     }
+ 
+-    /// The same object with every attachment but a resolve's loaded: a pass's begin again after
+-    /// its encoder ended its rendering early, which loads what it stored. A resolve's attachment,
+-    /// which each resolve writes whole, keeps its load.
+-    pub(crate) fn resumed(&self) -> Shape {
+-        let mut shape = self.clone();
+-        for a in &mut shape.attachments {
+-            a.load = vk::AttachmentLoadOp::LOAD;
+-            a.stencil_load = vk::AttachmentLoadOp::LOAD;
++    /// Reuse the begin lookup key for a restart. Only the colours (including second planes)
++    /// and depth/stencil load what they stored. Resolves write their attachments whole.
++    /// Return whether a different object needs looking up.
++    pub(crate) fn resume(&mut self) -> bool {
++        let load = vk::AttachmentLoadOp::LOAD;
++        let mut changed = false;
++        for &at in self.colors.iter().flatten().chain(&self.depth_stencil) {
++            let a = &mut self.attachments[at as usize];
++            changed |= a.load != load || a.stencil_load != load;
++            a.load = load;
++            a.stencil_load = load;
+         }
+-        let resolves = (self.resolves.iter().flatten())
+-            .chain((self.depth_stencil_resolve.iter()).map(|(at, _, _)| at));
+-        for &at in resolves {
+-            shape.attachments[at as usize] = self.attachments[at as usize];
+-        }
+-        shape
++        changed
+     }
+ 
+     /// Whether this render pass object prepends an empty subpass 0 before its drawing subpass:
+@@ -674,6 +672,12 @@ pub(crate) type References = (
+ 
+ #[cfg(test)]
+ impl Shape {
++    pub(crate) fn resumed(&self) -> Shape {
++        let mut shape = self.clone();
++        shape.resume();
++        shape
++    }
++
+     pub(crate) fn references(&self) -> References {
+         let of = |at: &Option<u32>| {
+             at.map(|at| {
+@@ -767,9 +771,9 @@ pub(crate) struct Begun {
+ /// The objects of a pass's begins that its command buffer keeps.
+ pub(crate) struct BegunHeld {
+     begin: Arc<Object>,
+-    /// The shape of `begin`, of which the twin is made ([`Begun::resume`]): here, out of the
++    /// The restart key when its loads differ from the original ([`Begun::resume`]): here, out of the
+     /// render encoder, which holds the pass inline (`tests::command`'s bound on its size).
+-    shape: Shape,
++    resume_shape: Option<Shape>,
+     /// The twin that loads every attachment, once the encoder ended the rendering early.
+     resume: OnceLock<Arc<Object>>,
+     /// An uninterrupted pass may omit the final stores of these memoryless attachments.
+@@ -801,10 +805,9 @@ impl Begun {
+         if held.resume.get().is_some() {
+             return Ok(());
+         }
+-        let resumed = held.shape.resumed();
+-        let twin = match resumed == held.shape {
+-            true => Arc::clone(&held.begin),
+-            false => lock(&core.render_passes.kept).pass(core, &resumed)?,
++        let twin = match &held.resume_shape {
++            None => Arc::clone(&held.begin),
++            Some(key) => lock(&core.render_passes.kept).pass(core, key)?,
+         };
+         // Only the pass's encoder sets it, and it found it empty above.
+         held.resume.get_or_init(|| twin);
+@@ -1115,8 +1118,7 @@ fn begun_form(
+     // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
+     let bound = colors.len().min(IN_PLACE_COLORS as usize);
+     let input_refs = inputs.then(|| colors[..bound].to_vec());
+-    let mut kept = lock(&passes.kept);
+-    let shape = Shape {
++    let mut shape = Shape {
+         attachments: laid.iter().map(|l| l.described).collect(),
+         colors,
+         inputs: input_refs,
+@@ -1124,16 +1126,19 @@ fn begun_form(
+         depth_stencil,
+         depth_stencil_resolve,
+     };
+-    let begin = kept.pass(core, &shape)?;
+-    let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
++    // The optional final stores use the original loads, not the restart's.
+     let mask = if allow_discard {
+         pass.discard
+     } else {
+         DiscardMask::EMPTY
+     };
+-    let discard = if !mask.is_empty() {
++    let final_shape = (!mask.is_empty()).then(|| shape.discarding(mask));
++    let mut kept = lock(&passes.kept);
++    let begin = kept.pass(core, &shape)?;
++    let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
++    let discard = if let Some(final_shape) = &final_shape {
+         // This variant is optional. The regular pass is still valid if it cannot be made.
+-        kept.pass(core, &shape.discarding(mask))
++        kept.pass(core, final_shape)
+             .ok()
+             .map(|object| (object, mask))
+     } else {
+@@ -1143,7 +1148,7 @@ fn begun_form(
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+             begin,
+-            shape,
++            resume_shape: shape.resume().then_some(shape),
+             resume: OnceLock::new(),
+             discard,
+             framebuffer,
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index d3ce696ac1e71436229d0fa19c670da165ab14e0..c8a9fb264aa24bc1412cf94345a367518e88845f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -229,6 +229,29 @@ fn the_begin_again_loads_everything() {
+     }
+ }
+ 
++#[test]
++fn the_restart_key_changes_once_without_rekeying_the_cached_begin() {
++    for inputs in [false, true] {
++        let plane = vk::Format::R8_UNORM;
++        let mut key = Shape::of(&form(&[A, NONE, B, plane], 1, D, D), inputs);
++        let begin = key.clone();
++        let mut kept = Kept::new();
++        kept.keep(key.clone(), 1);
++        assert!(key.resume());
++        assert!(key.references() == begin.references());
++        assert!(key.stores() == begin.stores());
++        assert_eq!(kept.find(&key), None);
++        kept.keep(key.clone(), 2);
++        assert!(!key.resume());
++        assert_eq!(kept.find(&key), Some(2));
++        assert_eq!(kept.find(&begin), Some(1));
++
++        // No colours and both aspects already loaded: reuse the begin object.
++        let mut depth = Shape::of(&form(&[], 0, D, D), inputs);
++        assert!(!depth.resume());
++    }
++}
++
+ #[test]
+ fn the_device_keeps_the_last_sixty_four() {
+     let mut kept: Kept<u32, u32> = Kept::new();
