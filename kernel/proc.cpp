@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <string_view>
 
 #include "commpage.h"
@@ -173,6 +174,7 @@ struct Table {
     char name[48];  // the executable's name, as a tweak's filter gives it
     std::atomic<uint32_t> crashes;
   } tweak_daemons[kMaxTweakDaemons];
+  std::atomic<int> proc_hi;  // one past the highest slot ever reserved, raised under lock
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -180,6 +182,23 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// Even reading unused slots faults in pages of the shared memfd. Never shrink
+// the bound: holes can be reused and exited children remain until reaped.
+static_assert(std::atomic<int>::is_always_lock_free);
+std::span<Proc> allocated_procs() {
+  return {g->procs, static_cast<size_t>(g->proc_hi.load(std::memory_order_relaxed))};
+}
+
+Proc& new_child(int slot) {
+  // Reserve the range before the child can publish its host pid.
+  if (slot >= g->proc_hi.load(std::memory_order_relaxed))
+    g->proc_hi.store(slot + 1, std::memory_order_release);
+  Proc& p = g->procs[slot];
+  memset(static_cast<void*>(&p), 0, sizeof p);
+  p.used = true;
+  return p;
+}
 
 // Where iOS has the apps that are installed, its own and others', each with its extensions.
 constexpr char kAppsDir[] = "/var/containers/Bundle/Application/";
@@ -239,7 +258,7 @@ void note_exec() {
 }
 
 Proc* by_pid(int32_t pid) {
-  for (auto& p : g->procs)
+  for (auto& p : allocated_procs())
     if (p.used && p.pid == pid) return &p;
   return nullptr;
 }
@@ -253,7 +272,7 @@ void adopt_persona(Proc& p, const uint32_t* info) {
 }
 
 Proc* by_host_pid(int32_t hp) {
-  for (auto& p : g->procs)
+  for (auto& p : allocated_procs())
     if (p.used && p.host_pid == hp) return &p;
   return nullptr;
 }
@@ -404,6 +423,7 @@ uint8_t tweak_daemon(const char* gpath) {
 
 void init_first(int32_t pid) {
   g = shm::make<Table>();
+  g->proc_hi = 1;
   g->next_pid = pid + 1;
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
@@ -1103,7 +1123,7 @@ void shed_under_pressure() {
   int early_appex = 0;
   if (pct >= levels.ondemand_pct && pct < 35) {
     shm::Hold h(g->lock);
-    for (const auto& p : g->procs) {
+    for (const auto& p : allocated_procs()) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       if (is_early_shed_appex(p.path)) ++early_appex;
     }
@@ -1123,7 +1143,7 @@ void shed_under_pressure() {
   int n = 0;
   {
     shm::Hold h(g->lock);
-    for (auto& p : g->procs) {
+    for (auto& p : allocated_procs()) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const int tier = shed_tier(p.path, pct, levels);
       if (tier < 0) continue;
@@ -1204,7 +1224,7 @@ bool poll_children() {
   int n = 0;
   {
     shm::Hold h(g->lock);
-    for (int k = 0; k < kMaxProcs; ++k) {
+    for (int k = 0, end = g->proc_hi.load(std::memory_order_relaxed); k < end; ++k) {
       Proc& p = g->procs[k];
       // A child that already said it ended is waited for here too: its SIGCHLD is posted once
       // it is really gone, as XNU does when it becomes waitable.
@@ -1374,7 +1394,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       int32_t self_sid = self().sid ? self().sid : kProcessGroup;
       bool found = false;
-      for (const auto& p : g->procs) {
+      for (const auto& p : allocated_procs()) {
         if (p.used && !p.exited && p.pgid == spawn_pgroup &&
             (p.sid ? p.sid : kProcessGroup) == self_sid && p.host_pgid > 0) {
           found = true;
@@ -1455,9 +1475,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
     if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
-    Proc& p = g->procs[pslot];
-    memset(static_cast<void*>(&p), 0, sizeof p);
-    p.used = true;
+    Proc& p = new_child(pslot);
     p.pid = pid;
     p.ppid = self().pid;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
@@ -1673,9 +1691,7 @@ trap::Sys fork() {
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task, /*inherit_vm=*/true);
     if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
-    Proc& p = g->procs[pslot];
-    memset(static_cast<void*>(&p), 0, sizeof p);
-    p.used = true;
+    Proc& p = new_child(pslot);
     p.pid = pid;
     p.ppid = self().pid;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
@@ -1896,7 +1912,7 @@ bool audit_session_in_use(int32_t asid) {
   // Same process -> IPC order as spawn. A port handed to a child must
   // never disappear between the port lookup and publication in the child.
   shm::Hold h(g->lock);
-  for (const auto& p : g->procs)
+  for (const auto& p : allocated_procs())
     if (p.used && p.asid == asid) return true;
   return ipc::audit_session_has_port(asid);
 }
@@ -1912,7 +1928,7 @@ bool cred_of_pid(int32_t pid, Cred* out) {
 int host_pids(int32_t* out, int cap) {
   shm::Hold h(g->lock);
   int n = 0;
-  for (auto& p : g->procs)
+  for (auto& p : allocated_procs())
     if (p.used && !p.exited && p.host_pid > 0 && n < cap) out[n++] = p.host_pid;
   return n;
 }
@@ -1920,7 +1936,7 @@ int host_pids(int32_t* out, int cap) {
 int guest_pids(int32_t (&out)[kMaxProcs]) {
   shm::Hold h(g->lock);
   int n = 0;
-  for (auto& p : g->procs)
+  for (auto& p : allocated_procs())
     if (p.used && !p.exited && p.host_pid > 0) out[n++] = p.pid;
   return n;
 }
@@ -1928,7 +1944,7 @@ int guest_pids(int32_t (&out)[kMaxProcs]) {
 int filter_pids(int type, uint32_t arg, int32_t (&out)[kMaxProcs]) {
   shm::Hold h(g->lock);
   int n = 0;
-  for (auto& p : g->procs) {
+  for (auto& p : allocated_procs()) {
     if (!p.used || p.exited || p.host_pid <= 0) continue;
     bool ok = false;
     switch (type) {
@@ -2060,7 +2076,7 @@ int coalition_type_of(uint64_t cid) {
   if (!cid) return -1;
   shm::Hold h(g->lock);
   int type = -1;
-  for (const auto& p : g->procs) {
+  for (const auto& p : allocated_procs()) {
     if (!p.used || p.exited || p.host_pid <= 0) continue;
     if (p.coalition_id[0] && p.coalition_id[0] == cid) type = kCoalitionResource;
     if (p.coalition_id[1] && p.coalition_id[1] == cid) return kCoalitionJetsam;
@@ -2098,7 +2114,7 @@ int list_coalitions(int type, bool own_only, uint32_t euid, CoalitionEntry* out,
     }
     if (n < kMaxProcs * 2) found[n++] = {id, t, 1};
   };
-  for (const auto& p : g->procs) {
+  for (const auto& p : allocated_procs()) {
     if (!p.used || p.exited || p.host_pid <= 0) continue;
     if (own_only && p.cred.euid != euid && p.pid != self().pid) continue;
     if (type < 0 || type == 0) add(p.coalition_id[0] ? p.coalition_id[0] : 1, 0);
@@ -2115,7 +2131,7 @@ int coalition_pids(uint64_t cid, bool own_only, uint32_t euid, int32_t* out, int
   shm::Hold h(g->lock);
   int n = 0;
   bool any = false;
-  for (const auto& p : g->procs) {
+  for (const auto& p : allocated_procs()) {
     if (!p.used || p.exited || p.host_pid <= 0) continue;
     uint64_t r = p.coalition_id[0] ? p.coalition_id[0] : 1;
     uint64_t j = p.coalition_id[1] ? p.coalition_id[1] : 2;
@@ -2154,7 +2170,7 @@ int snapshot_net(NetSnapshot* out, int max_out) {
   if (!g || max_out <= 0) return 0;
   shm::Hold h(g->lock);
   int n = 0;
-  for (const auto& p : g->procs) {
+  for (const auto& p : allocated_procs()) {
     if (!p.used || p.exited || p.host_pid <= 0) continue;
     uint64_t trxb = __atomic_load_n(&p.tcp_rx_bytes, __ATOMIC_RELAXED);
     uint64_t ttxb = __atomic_load_n(&p.tcp_tx_bytes, __ATOMIC_RELAXED);
@@ -2228,7 +2244,7 @@ trap::Sys setpgid(int32_t gpid, int32_t gpgid) {
     if (target_gpgid == target_gpid) {
       target_hpgid = target->host_pid;
     } else {
-      for (const auto& p : g->procs) {
+      for (const auto& p : allocated_procs()) {
         if (p.used && !p.exited && p.pgid == target_gpgid && p.sid == target->sid && p.host_pgid > 0) {
           target_hpgid = p.host_pgid;
           break;
@@ -2268,7 +2284,7 @@ int32_t pgid_of(int32_t gpid) {
 int32_t host_pgid_of_guest(int32_t guest_pgid) {
   if (guest_pgid <= 0) return -1;
   shm::Hold h(g->lock);
-  for (const auto& p : g->procs)
+  for (const auto& p : allocated_procs())
     if (p.used && !p.exited && p.pgid == guest_pgid && p.host_pgid > 0) return p.host_pgid;
   Proc* leader = by_pid(guest_pgid);
   if (leader && !leader->exited && leader->host_pid > 0) return leader->host_pid;
@@ -2278,9 +2294,9 @@ int32_t host_pgid_of_guest(int32_t guest_pgid) {
 int32_t guest_pgid_of_host(int32_t host_pgid) {
   if (host_pgid <= 0) return kProcessGroup;
   shm::Hold h(g->lock);
-  for (const auto& p : g->procs)
+  for (const auto& p : allocated_procs())
     if (p.used && !p.exited && p.host_pgid == host_pgid && p.pgid > 0) return p.pgid;
-  for (const auto& p : g->procs)
+  for (const auto& p : allocated_procs())
     if (p.used && p.host_pgid == host_pgid && p.pgid > 0) return p.pgid;
   if (Proc* leader = by_host_pid(host_pgid)) return leader->pgid ? leader->pgid : leader->pid;
   return kProcessGroup;
@@ -2294,7 +2310,8 @@ int32_t guest_pid_of(int32_t host_pid) {
 
 int32_t guest_pid_of_signal_safe(int32_t host_pid) {
   if (!g || host_pid <= 0) return -1;
-  for (int i = 0; i < kMaxProcs; ++i) {
+  const int end = g->proc_hi.load(std::memory_order_acquire);
+  for (int i = 0; i < end; ++i) {
     if (!__atomic_load_n(&g->procs[i].used, __ATOMIC_ACQUIRE)) continue;
     if (__atomic_load_n(&g->procs[i].host_pid, __ATOMIC_RELAXED) == host_pid) {
       int32_t pid = __atomic_load_n(&g->procs[i].pid, __ATOMIC_RELAXED);
@@ -2445,7 +2462,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     int ntargets = 0, nposts = 0;
     {
       shm::Hold h(g->lock);
-      for (auto& p : g->procs) {
+      for (auto& p : allocated_procs()) {
         if (!p.used || p.exited || p.pgid != target_gpgid || p.host_pid <= 0) continue;
         if (sig == SIGCONT && p.suspend_count > 0) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
@@ -2596,7 +2613,7 @@ int task_suspend_resume(int task, bool suspend) {
   int32_t pid = -1;
   {
     shm::Hold h(g->lock);
-    for (auto& p : g->procs)
+    for (auto& p : allocated_procs())
       if (p.used && !p.exited && p.task == task) pid = p.pid;
     if (pid < 0) return 4;
   }

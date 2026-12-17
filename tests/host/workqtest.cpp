@@ -623,7 +623,15 @@ bool test_kqueue_close_reclaims_slots_and_knotes() {
 bool run_in_fork(bool (*fn)()) {
   auto child = idroid::proc::fork();
   if (child.err) return false;
-  if (child.v1) _exit(fn() ? 0 : 1);
+  if (child.v1) {
+    // A newly reserved slot must be visible to both locked and signal-time lookups.
+    const int32_t pid = idroid::proc::self_pid();
+    if (idroid::proc::host_pid_of(pid) != getpid() || idroid::proc::guest_pid_of_signal_safe(getpid()) != pid) {
+      fprintf(stderr, "fork: child pid %d missing from process table\n", pid);
+      _exit(1);
+    }
+    _exit(fn() ? 0 : 1);
+  }
   int status = 0;
   return wait(&status) >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }

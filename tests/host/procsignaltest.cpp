@@ -28,8 +28,8 @@ int main() {
   static p::Table table{};
   p::g = &table;
   p::self().pid = 1;
-  auto& child = table.procs[1];
-  child.used = true;
+  table.proc_hi = 1;
+  auto& child = p::new_child(1);
   child.pid = 2;
   child.suspend_count = 1;
 
