@@ -918,10 +918,10 @@ func jobCmd(args []string) error {
 		return errors.Join(packagesErr, stageErr, jobErr)
 	}
 	if err := refreshCachePatches(*root); err != nil {
-		return err
+		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
-		return err
+		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if !isWatch(*root) {
 		// Wi-Fi registration can retry next boot. A damaged preferences
