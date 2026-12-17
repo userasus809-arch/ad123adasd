@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 
 	"github.com/blacktop/go-plist"
@@ -519,6 +520,29 @@ func validBinaryPlist(path string) bool {
 	return true
 }
 
+// A pruned cache may contain only our jobs. It is not a firmware source.
+func hasNativeJobs(jobs map[string]any) bool {
+	for key, raw := range jobs {
+		if _, ok := raw.(map[string]any); ok && !strings.HasPrefix(key, "/System/Library/LaunchDaemons/dev.idroid.") {
+			return true
+		}
+	}
+	return false
+}
+
+func binaryLaunchdJobs(path string) (map[string]any, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) < 8 || string(raw[:8]) != "bplist00" {
+		return nil, false
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return nil, false
+	}
+	jobs, ok := doc["LaunchDaemons"].(map[string]any)
+	return jobs, ok
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -537,9 +561,17 @@ func pruneLaunchdCache(root string) error {
 	}
 	var raw []byte
 	var doc map[string]any
+	stamp, stampErr := os.ReadFile(stampPath)
+	if stampErr != nil && !os.IsNotExist(stampErr) {
+		return fmt.Errorf("read .launchd.pruned: %w", stampErr)
+	}
+	current := stampErr == nil && string(stamp) == launchdPruneVersion
+	watch := isWatch(root)
 	if origErr == nil {
-		if b, err := os.ReadFile(stampPath); err == nil && string(b) == launchdPruneVersion && validBinaryPlist(cachePath) {
-			return nil
+		if current {
+			if jobs, ok := binaryLaunchdJobs(cachePath); ok && (watch || hasNativeJobs(jobs)) {
+				return nil
+			}
 		}
 		var err error
 		raw, err = os.ReadFile(origPath)
@@ -547,7 +579,11 @@ func pruneLaunchdCache(root string) error {
 			return fmt.Errorf("read launchd.plist.orig: %w", err)
 		}
 		if _, err := plist.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("unmarshal launchd.plist: %w", err)
+			return fmt.Errorf("unmarshal launchd.plist.orig: %w", err)
+		}
+		jobs, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok || (!watch && !hasNativeJobs(jobs)) {
+			return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons; restore the matching firmware's original and retry")
 		}
 	} else if os.IsNotExist(origErr) {
 		if cacheErr != nil {
@@ -562,8 +598,13 @@ func pruneLaunchdCache(root string) error {
 			return fmt.Errorf("unmarshal launchd.plist: %w", err)
 		}
 		// Do not make an incomplete input the permanent source for later retries.
-		if _, ok := doc["LaunchDaemons"].(map[string]any); !ok {
+		_, ok := doc["LaunchDaemons"].(map[string]any)
+		if !ok {
 			return fmt.Errorf("launchd.plist has no LaunchDaemons dictionary")
+		}
+		// A stamp of any version identifies a reused, already-pruned live table.
+		if stampErr == nil {
+			return fmt.Errorf("launchd.plist.orig is missing; restore the matching firmware's original and retry")
 		}
 		if err := writeFileAtomic(origPath, raw); err != nil {
 			return fmt.Errorf("backup launchd.plist: %w", err)
@@ -572,8 +613,10 @@ func pruneLaunchdCache(root string) error {
 		return origErr
 	}
 
-	watch := isWatch(root)
 	pruneLaunchdDocFor(doc, watch)
+	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
+		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
+	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this. (They are built for the phone's system.)
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
