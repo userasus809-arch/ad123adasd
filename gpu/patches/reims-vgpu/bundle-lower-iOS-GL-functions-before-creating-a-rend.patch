@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LiangKam <lweijin87@gmail.com>
+Date: Thu, 17 Dec 2026 11:32:02 +0800
+Subject: [PATCH] bundle: lower iOS GL functions before creating a render
+ pipeline
+
+Upstream-Status: Pending
+Signed-off-by: LiangKam <lweijin87@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm        | 16 ++++++++++
+ guest/bundle/src/RgfxGLLowering.cpp           | 28 ++++++++++++++++--
+ guest/bundle/src/RgfxMetalDevice+Pipelines.mm | 26 +++++++++++++++++
+ guest/bundle/tests/protocol_members.txt       |  6 ++--
+ guest/bundle/tests/protocol_tests.mm          | 29 ++++++++++++++++---
+ 5 files changed, 95 insertions(+), 10 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index b912eefce9d4e0984ca1022aad92f861f6b89323..15ce79a6ea92932a67668673652090421d8aeacc 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4527,6 +4527,15 @@ RGFX_LOG_UNRECOGNIZED
+ {
+ 	_enc->renderSetDepthStencilState(rgfxNamed(_enc, depthStencilState));
+ }
++// AppleMetalGLRenderer sets these before drawing, including for inline video.
++- (void)setViewportTransformEnabled:(BOOL)enabled
++{
++	_enc->renderSetViewportTransformEnabled(enabled);
++}
++- (void)setAlphaTestReferenceValue:(float)value
++{
++	_enc->renderSetAlphaTestReferenceValue(value);
++}
+ - (void)setViewport:(MTLViewport)viewport
+ {
+ 	_enc->renderSetViewport(viewport.originX, viewport.originY, viewport.width, viewport.height,
+@@ -5970,6 +5979,13 @@ RGFX_LOG_UNRECOGNIZED
+ 	}
+ }
+ 
++// The GL renderer also uses the fixed-index form. Share the encoder state
++// with the explicit form so switching from a custom index resets it.
++- (void)setPrimitiveRestartEnabled:(BOOL)enabled
++{
++	[self setPrimitiveRestartEnabled:enabled index:kRgfxRestartAtAllOnes];
++}
++
+ // The vertex a primitive's flat inputs come from, which the host's encoder draws: mode 0 the
+ // first, as without a call, 1 the last (a triangle's third, strip triangle i's vertex i + 2, a
+ // line's second), as the Intel UHD 630's encoder answers it (measured, macOS 26.7.1).
+diff --git a/guest/bundle/src/RgfxGLLowering.cpp b/guest/bundle/src/RgfxGLLowering.cpp
+index dc10e764bd229b84e29be3d70a2fc278705392dc..879204024398472ad19e44edbab749f3419fd341 100644
+--- a/guest/bundle/src/RgfxGLLowering.cpp
++++ b/guest/bundle/src/RgfxGLLowering.cpp
+@@ -3,6 +3,7 @@
+  */
+ #include "RgfxGLLowering.hpp"
+ 
++#include <TargetConditionals.h>
+ #include <dlfcn.h>
+ #include <mach-o/loader.h>
+ #include <sys/stat.h>
+@@ -22,16 +23,27 @@
+ namespace {
+ 
+ constexpr char kCompilerVersions[] = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/";
+-constexpr char kPlugins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/";
++#if TARGET_OS_IOS
++constexpr char kPlugins[] = "/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin";
++#else
++constexpr char kPlugins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin";
++#endif
+ constexpr char kBuiltins[] = "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/Resources/GLDBuiltins.bc";
+ // The version where GPUCompiler.framework's Current names none (measured: macOS 26.6.1, 26.7.1 and
+ // 27.0.1 all ship 32023).
+ constexpr char kDefaultVersion[] = "32023";
+ 
+ typedef void *Ref;
++#if TARGET_OS_IOS
++typedef Ref (*GenerateFn)(Ref context, const void *ir, size_t length);
++constexpr char kGenerate[] = "oglCodeGenServiceGenerateIR";
++#else
+ typedef Ref (*GenerateFn)(Ref context, const void *ir, size_t length, const void *plugin, size_t pluginLength,
+                           void **returnData, size_t *returnLength);
+ 
++constexpr char kGenerate[] = "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData";
++#endif
++
+ struct Libraries {
+ 	bool loaded = false;
+ 	std::string why;
+@@ -98,7 +110,7 @@ Libraries &libraries()
+ 		const std::string version = compilerVersion();
+ 		const std::string llvmPath = libs.llvmPath =
+ 		    std::string(kCompilerVersions) + version + "/Libraries/libLLVM.dylib";
+-		const std::string pluginPath = libs.pluginPath = std::string(kPlugins) + "libGLDPlugin" + version + ".dylib";
++		const std::string pluginPath = libs.pluginPath = std::string(kPlugins) + version + ".dylib";
+ 		void *llvm = dlopen(llvmPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+ 		if (llvm == nullptr) {
+ 			libs.why = "no " + llvmPath;
+@@ -144,7 +156,7 @@ Libraries &libraries()
+ 		}
+ 		void (*initialize)(void) = nullptr;
+ 		if (!symbol(plugin, "oglCodeGenServiceInitialize", initialize, why) ||
+-		    !symbol(plugin, "oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData", libs.generate, why))
++		    !symbol(plugin, kGenerate, libs.generate, why))
+ 			return;
+ 		initialize();
+ 		libs.loaded = true;
+@@ -1841,6 +1853,15 @@ bool RgfxLowerGLIR(const uint8_t *ir, size_t irLength, const uint8_t *plugin, si
+ 	}
+ 	static std::mutex &serial = *new std::mutex(); // never destroyed, as libraries()'s
+ 	std::lock_guard<std::mutex> hold(serial);
++#if TARGET_OS_IOS
++	(void)plugin;
++	if (pluginLength != 0) {
++		why = "the iOS generator takes no variant data";
++		return false;
++	}
++	Ref context = l.contextCreate();
++	Ref module = l.generate(context, ir, irLength);
++#else
+ 	Ref context = l.contextCreate();
+ 	void *returnData = nullptr;
+ 	size_t returnLength = 0;
+@@ -1850,6 +1871,7 @@ bool RgfxLowerGLIR(const uint8_t *ir, size_t irLength, const uint8_t *plugin, si
+ 		out.returnData.assign(r, r + returnLength);
+ 		free(returnData);
+ 	}
++#endif
+ 	bool ok = module != nullptr;
+ 	if (!ok)
+ 		why = "the GL code generator made no module";
+diff --git a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
+index a8590e9b8ae00d9f58cb5f4d5b4def72a2c5dba6..0caf9ab79d3ce3c38bee4242f308a0b42914947e 100644
+--- a/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
++++ b/guest/bundle/src/RgfxMetalDevice+Pipelines.mm
+@@ -4,6 +4,8 @@
+  */
+ 
+ #import "RgfxMetalDevice+Pipelines.h"
++#import "RgfxGLFunction.h"
++#include <TargetConditionals.h>
+ #include "RgfxLogOnce.hpp"
+ 
+ #import "RgfxArgumentEncoder.h"
+@@ -800,6 +802,30 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
+                             options:(MTLPipelineOption)options
+                               error:(__autoreleasing NSError **)error
+ {
++#if TARGET_OS_IOS
++	// AppleMetalGLRenderer passes the GL functions directly. Lower them on a
++	// copy so the caller can reuse its descriptor and ordinary Metal stages.
++	id<MTLFunction> vertex = descriptor.vertexFunction, fragment = descriptor.fragmentFunction;
++	const bool glVertex = [(id)vertex isKindOfClass:[RgfxGLFunction class]];
++	const bool glFragment = [(id)fragment isKindOfClass:[RgfxGLFunction class]];
++	if (glVertex || glFragment) {
++		auto lower = [](id<MTLFunction> function) {
++			return [(RgfxGLFunction *)function newFunctionWithPluginData:[NSData data] bitcodeType:3];
++		};
++		if (glVertex)
++			vertex = lower(vertex);
++		if (glFragment)
++			fragment = lower(fragment);
++		if ((glVertex && !vertex) || (glFragment && !fragment)) {
++			if (error)
++				*error = RgfxMakeError(RgfxMetalErrorRefused, @"could not lower an OpenGL ES shader");
++			return nil;
++		}
++		descriptor = [descriptor copy];
++		descriptor.vertexFunction = vertex;
++		descriptor.fragmentFunction = fragment;
++	}
++#endif
+ 	// MTLPipelineOptionFailOnBinaryArchiveMiss answers Metal's miss where the descriptor's
+ 	// archives lack one of its functions' compiles; without it a miss compiles as Metal's does.
+ 	if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0) {
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 2b431c5012ca7ca1cfff19b9a4e00c0184156536..ce5b3cf81c85d10c6549f94250d55d8820d90409 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1777,7 +1777,7 @@ endEncodingAndRetrieveProgramAddressTable implemented
+ insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
+ isMemorylessRender metal NO, as Metal's IOAccel render encoder, MTLIOAccelRenderCommandEncoder, answers (unmeasured: macOS 27.0.1's Metal on the M3 Max)
+ resetTileCondition absent %spi-neither
+-setAlphaTestReferenceValue: absent %spi-neither
++setAlphaTestReferenceValue: implemented
+ setClipPlane:p2:p3:p4:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex: absent %spi-neither
+@@ -1800,7 +1800,7 @@ setObjectIntersectionFunctionTables:withBufferRange: partial ray tracing
+ setObjectVisibleFunctionTable:atBufferIndex: partial function pointers
+ setObjectVisibleFunctionTables:withBufferRange: partial function pointers
+ setPointSize: absent %spi-neither
+-setPrimitiveRestartEnabled: absent %spi-neither
++setPrimitiveRestartEnabled: implemented
+ setPrimitiveRestartEnabled:index: implemented
+ setProvokingVertexMode: implemented
+ setStencilCleared gap what Metal's encoder does with it is not established; this does nothing
+@@ -1811,7 +1811,7 @@ setTransformFeedbackState: absent %spi-neither
+ setTriangleFrontFillMode:backFillMode: absent %spi-neither
+ setVertexAmplificationMode:value: unsupported a vertex amplification mode
+ setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex: absent %spi-neither
+-setViewportTransformEnabled: absent %spi-neither
++setViewportTransformEnabled: implemented
+ useResidencySet: partial %x86-residency
+ useResidencySets:count: partial %x86-residency
+ useResourceGroup:usage:stages: absent %spi-neither
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 32c3f4100926341808137e642c623cef7bb4ed9c..a7b5db62606766cd69cb224f9d0d9455c97520fc 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -2132,6 +2132,12 @@ void test_framework_members()
+ 			[renc setFragmentTexture:image atIndex:3];
+ 			[renc setFragmentSamplerState:nil atIndex:5];
+ 		}
++		const SEL transform = @selector(setViewportTransformEnabled:);
++		const SEL alpha = @selector(setAlphaTestReferenceValue:);
++		CHECK([renc respondsToSelector:transform] && [renc respondsToSelector:alpha]);
++		((void (*)(id, SEL, BOOL))objc_msgSend)(renc, transform, NO);
++		((void (*)(id, SEL, BOOL))objc_msgSend)(renc, transform, YES);
++		((void (*)(id, SEL, float))objc_msgSend)(renc, alpha, 0.5f);
+ 		// Every line width is posted, as its bits.
+ 		((void (*)(id, SEL, float))objc_msgSend)(renc, @selector(setLineWidth:), 1.0f);
+ 		((void (*)(id, SEL, float))objc_msgSend)(renc, @selector(setLineWidth:), 3.5f);
+@@ -2151,6 +2157,16 @@ void test_framework_members()
+ 		CHECK(a != nullptr && b != nullptr && a->body == b->body);
+ 	}
+ 	CHECK(findOp(together, RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE)->as<RgfxOpSetFragmentTexture>().index == 3);
++	for (size_t n = 0; n < 2; n++) {
++		const Op *op = findOp(together, RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED, n);
++		CHECK(op != nullptr && op->body.size() == sizeof(RgfxOpSetViewportTransformEnabled));
++		auto value = op->as<RgfxOpSetViewportTransformEnabled>();
++		CHECK(value.enabled == n && value.reserved_04 == 0);
++	}
++	const Op *ref = findOp(together, RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE);
++	CHECK(ref != nullptr && ref->body.size() == sizeof(RgfxOpSetAlphaTestReferenceValue));
++	auto reference = ref->as<RgfxOpSetAlphaTestReferenceValue>();
++	CHECK(reference.reference_value_bits == 0x3f000000u && reference.reserved_04 == 0);
+ 	const float widths[] = {1.0f, 3.5f};
+ 	for (size_t n = 0; n < 2; n++) {
+ 		const Op *w = findOp(together, RGFX_OP_RENDER_SET_LINE_WIDTH, n);
+@@ -2162,7 +2178,7 @@ void test_framework_members()
+ 	}
+ 	CHECK(findOp(together, RGFX_OP_RENDER_SET_LINE_WIDTH, 2) == nullptr);
+ 
+-	// The GL renderer's two encoder SPIs, as the Intel 630 answers them. A restart that is not
++	// The GL renderer's encoder SPIs, as the Intel 630 answers them. A restart that is not
+ 	// enabled posts nothing until an enabled one came before it, then the all-ones index once; an
+ 	// enabled one posts its index, once while it stays. Every provoking vertex mode is posted.
+ 	{
+@@ -2180,6 +2196,10 @@ void test_framework_members()
+ 		restart(NO, 7);
+ 		restart(NO, 7);
+ 		restart(YES, 0xffff);
++		const SEL fixed = @selector(setPrimitiveRestartEnabled:);
++		CHECK([renc respondsToSelector:fixed]);
++		((void (*)(id, SEL, BOOL))objc_msgSend)(renc, fixed, YES);
++		((void (*)(id, SEL, BOOL))objc_msgSend)(renc, fixed, NO);
+ 		((void (*)(id, SEL, NSUInteger))objc_msgSend)(renc, provokingSel, 1);
+ 		((void (*)(id, SEL, NSUInteger))objc_msgSend)(renc, provokingSel, 0);
+ 		[renc endEncoding];
+@@ -2188,14 +2208,15 @@ void test_framework_members()
+ 		const std::vector<Op> ops = fx.nextOps(&seqno);
+ 		fx.complete(rcb, seqno);
+ 		// The second carries the all-ones index (kRgfxRestartAtAllOnes).
+-		const uint64_t restarts[][2] = {{3, 1}, {0xffffffffu, 0}, {0xffff, 1}};
+-		for (size_t n = 0; n < 3; n++) {
++		const uint64_t restarts[][2] = {
++		    {3, 1}, {0xffffffffu, 0}, {0xffff, 1}, {0xffffffffu, 1}, {0xffffffffu, 0}};
++		for (size_t n = 0; n < 5; n++) {
+ 			const Op *r = findOp(ops, RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED, n);
+ 			CHECK(r != nullptr && r->body.size() == sizeof(RgfxOpSetPrimitiveRestartEnabled));
+ 			const RgfxOpSetPrimitiveRestartEnabled b = r->as<RgfxOpSetPrimitiveRestartEnabled>();
+ 			CHECK(b.index == restarts[n][0] && b.enabled == restarts[n][1] && b.reserved_0c == 0);
+ 		}
+-		CHECK(findOp(ops, RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED, 3) == nullptr);
++		CHECK(findOp(ops, RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED, 5) == nullptr);
+ 		for (uint64_t mode = 0; mode < 2; mode++) {
+ 			const Op *p = findOp(ops, RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE, mode);
+ 			CHECK(p != nullptr && p->as<RgfxOpSetProvokingVertexMode>().mode == 1 - mode);

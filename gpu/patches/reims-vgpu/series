@@ -41,3 +41,6 @@ bundle-unify-separate-depth-and-stencil-attachments-.patch
 bug-Map-CoreVideo-matrix-code-5-to-the-BT.601-coeffi.patch
 Export-coherence-call-wall-time-through-runtime-diag.patch
 copied-skip-rescanning-read-only-chunks-across-split.patch
+bundle-lower-iOS-GL-functions-before-creating-a-rend.patch
+bundle-expand-direct-OpenGL-ES-triangle-fans-into-in.patch
+bundle-preserve-OpenGL-ES-clip-and-window-depth-on-i.patch
