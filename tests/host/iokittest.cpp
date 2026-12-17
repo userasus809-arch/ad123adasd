@@ -148,6 +148,7 @@ gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_
   return gpulink::SwapResult::Separate;
 }
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
+void frame_thread(bool) {}
 }  // namespace gpu
 
 static int g_changed_calls = 0;

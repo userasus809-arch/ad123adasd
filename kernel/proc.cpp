@@ -829,6 +829,13 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 // of them gets back to its program once exit() has begun.
 static std::atomic<int> g_ending{0};
 
+// The process type of this process's spawn (psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK, 0x0f00):
+// 0x100 an app, 0x200 an app that launched in the background (TAL), 0x300 to 0x700 daemons and
+// drivers. A fork's child and a spawn that names none keep it.
+static uint32_t g_proc_type = 0;
+
+bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
+
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
@@ -1286,6 +1293,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigdefault = 0;
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
+  uint32_t spawn_proc_type = 0;
   uint32_t persona[4] = {};
   bool have_persona = false;
   uint64_t spawn_coal[2] = {};
@@ -1349,11 +1357,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
            persona[2], persona[3]);
     }
     if (attr) {
-      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
+      // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12),
+      // psa_binprefs[4] (+16), psa_pcontrol (+32), psa_apptype (+36) (XNU's bsd/sys/spawn_internal.h).
       memcpy(&flags, reinterpret_cast<void*>(attr), 2);
       memcpy(&sigdefault, reinterpret_cast<uint8_t*>(attr) + 4, 4);
       memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
       memcpy(&spawn_pgroup, reinterpret_cast<uint8_t*>(attr) + 12, 4);
+      memcpy(&spawn_proc_type, reinterpret_cast<uint8_t*>(attr) + 36, 4);
+      spawn_proc_type &= 0x0f00;  // POSIX_SPAWN_PROC_TYPE_MASK
     }
   }
   bool setexec = flags & 0x40;
@@ -1648,6 +1659,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_set_mask(current_thread(), sigmask);
   }
   if (setexec) note_exec();
+  if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
 }

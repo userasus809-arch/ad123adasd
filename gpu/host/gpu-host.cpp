@@ -698,6 +698,10 @@ class Host {
         case gpulink::kSurfaceGone:
           rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
           break;
+        case gpulink::kFrameThread:
+          rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
+                                   rq.scalars_in > 1 && rq.in[1] == 1);
+          break;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
         case gpulink::kMethod:
@@ -1413,6 +1417,19 @@ class Host {
     if (reply.size() < sizeof complete) return RGFX_STATUS_INVALID_ARGUMENT;
     memcpy(&complete, reply.data(), sizeof complete);
     return complete.status;
+  }
+
+  // A thread of iOS's that carries the frame (kFrameThread), the caller's own, `compositor`
+  // where it gives the compositor's swaps: it joins the frame hint (frame_hint.hpp).
+  int32_t frame_thread(int fd, int32_t tid, bool compositor) {
+    ucred cred = {};
+    socklen_t len = sizeof cred;
+    char task[64];
+    if (tid <= 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return kIOReturnBadArgument;
+    snprintf(task, sizeof task, "/proc/%d/task/%d", cred.pid, tid);
+    if (access(task, F_OK) != 0) return kIOReturnBadArgument;
+    if (g_frame_hint) frame_hint_.add_guest(tid, compositor);
+    return kIOReturnSuccess;
   }
 
   // ---- clients -----------------------------------------------------------------------------

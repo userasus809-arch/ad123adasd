@@ -58,6 +58,11 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
+// Whether this process was spawned as an app: the process type of its spawn attributes
+// (psa_apptype, POSIX_SPAWN_PROC_TYPE_APP_DEFAULT or _APP_TAL), which a spawn that names none
+// keeps from the process before it, as XNU keeps a task's. XNU starts such a process's main
+// thread at user-interactive QoS; a daemon's at the legacy class.
+bool spawned_as_app();
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);

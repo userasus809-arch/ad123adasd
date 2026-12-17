@@ -4022,6 +4022,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
+          // The thread that gives the swaps renders the compositor's frames: the GPU's host
+          // puts it under the frame's performance hint (gpu.h), once.
+          static thread_local bool frame_thread = false;
+          if (!frame_thread) {
+            frame_thread = true;
+            gpu::frame_thread(true);
+          }
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).
             char line[1024];

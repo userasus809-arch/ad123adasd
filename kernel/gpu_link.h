@@ -87,6 +87,15 @@ enum Op : uint32_t {
   // in[3..5] as kEventWait and in[6..7] as kEventSignal. out[0] is SwapResult.
   // An older host returns kIOReturnUnsupported before touching any event.
   kSwap = 15,
+
+  // The calling process's thread in[0] (a host thread id) carries iOS's frames: the
+  // compositor's render thread, or the main thread of a process spawned as an app. in[1] is 1
+  // for the first, the thread that gives the compositor's swaps, and 0 or absent for an app's.
+  // The host puts it under the frame's performance hint with the threads of its own that carry
+  // the frame, the compositor's before the apps' where the hint takes fewer threads than there
+  // are (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's.
+  // Of no client.
+  kFrameThread = 16,
 };
 
 enum class SwapResult : uint64_t {

@@ -394,7 +394,10 @@ stall by itself: the process's completion thread sleeps in that call (`4/0x107`)
 command buffer completes, so it takes about a second of every second at any frame rate.
 `--no-frame-hint` runs the host with no performance hint session
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
-long: compare the two on a phone whose governor holds its CPUs slow.
+long: compare the two on a phone whose governor holds its CPUs slow. iOS's own frame threads are
+under the hint too, in a second session (`the frame hint: a session of iOS's N threads`): ikernel
+names the thread that gives the compositor's swaps and the main thread of each process spawned as
+an app (`kFrameThread`).
 
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement

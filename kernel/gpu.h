@@ -95,6 +95,10 @@ void event_signal(uint64_t name, uint64_t value);
 // the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
 // its part of the frame against (kernel/gpu_link.h's kPresent).
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0);
+// The calling thread carries iOS's frames (the compositor's render thread, `compositor`, or
+// an app's main thread): the host gives it the frame's performance hint (kernel/gpu_link.h's
+// kFrameThread). Nothing where there is no host.
+void frame_thread(bool compositor = false);
 
 // The single-layer case with no outstanding release from the previous swap.
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
