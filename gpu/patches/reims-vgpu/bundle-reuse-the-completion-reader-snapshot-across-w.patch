@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 03:39:00 +0000
+Subject: [PATCH] bundle: reuse the completion reader snapshot across wakes
+
+Filling a fresh vector grows its storage under the reader lock on each
+wake. Keep the capacity local to run(), but drop every strong reference
+outside the lock before stopping or waiting. Only move a weak entry when
+compacting past a hole. Leave cold start/stop snapshots independent.
+
+Exercise releasing a reader while the thread sleeps, then compacting
+and stopping the survivor. The pump, arm/recheck and wait rules stand.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxCompletionThread.cpp | 23 +++++++++++++++-----
+ guest/bundle/tests/shell_tests.mm         | 26 +++++++++++++++++++++++
+ 2 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCompletionThread.cpp b/guest/bundle/src/RgfxCompletionThread.cpp
+index 2b36461865e0c9635fb556be5230de0444830fc4..e99cbadda7b24867c56d80b5f740842850efd3d9 100644
+--- a/guest/bundle/src/RgfxCompletionThread.cpp
++++ b/guest/bundle/src/RgfxCompletionThread.cpp
+@@ -31,20 +31,29 @@
+ 	// The wait answered kStop: the readers are stopped (RgfxReplyReader::stop).
+ 	std::atomic<bool> stopped{false};
+ 
+-	// The live readers, the gone ones dropped; marks each driven or not.
+-	std::vector<std::shared_ptr<RgfxReplyReader>> live(bool driven)
++	using Snapshot = std::vector<std::shared_ptr<RgfxReplyReader>>;
++
++	// Append the live readers to an empty snapshot, dropping the gone ones.
++	void live(bool driven, Snapshot &out)
+ 	{
+-		std::vector<std::shared_ptr<RgfxReplyReader>> out;
+ 		std::lock_guard<std::mutex> hold(lock);
+ 		size_t kept = 0;
+ 		for (auto &weak : readers) {
+ 			if (std::shared_ptr<RgfxReplyReader> reader = weak.lock()) {
+ 				reader->setDriven(driven);
+ 				out.push_back(std::move(reader));
+-				readers[kept++] = weak;
++				if (&readers[kept] != &weak)
++					readers[kept] = std::move(weak);
++				++kept;
+ 			}
+ 		}
+ 		readers.resize(kept);
++	}
++
++	Snapshot live(bool driven)
++	{
++		Snapshot out;
++		live(driven, out);
+ 		return out;
+ 	}
+ };
+@@ -117,15 +126,19 @@
+ void RgfxCompletionThread::run(std::shared_ptr<Shared> shared)
+ {
+ 	t_onCompletionThread = true;
++	Shared::Snapshot snapshot;
+ 	uint64_t seen = 0;
+ 	for (;;) {
+ 		// Every ring drained, then armed and looked at again: a record published before the
+ 		// arm is taken here, and one after it raises the vector.
+-		for (const std::shared_ptr<RgfxReplyReader> &reader : shared->live(true)) {
++		shared->live(true, snapshot);
++		for (const std::shared_ptr<RgfxReplyReader> &reader : snapshot) {
+ 			do {
+ 				reader->pump();
+ 			} while (reader->armAndCheck());
+ 		}
++		// Keep the storage, not the readers, across the wait. Drop them outside the lock.
++		snapshot.clear();
+ 		if (shared->stopping.load(std::memory_order_acquire))
+ 			break;
+ 		uint64_t now = seen;
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index ff863adbfdf84218ae271d15e187117780330aec..f42240531049510d41c9b5c653ed6688200a49b2 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -13986,6 +13986,31 @@
+ 	CHECK(reader.driven());
+ }
+ 
++// Each pass gives back its readers before sleeping. Dropping the first then leaves
++// a hole: the next reader must still be driven on later passes and stopped on close.
++void test_completion_thread_releases_readers_before_wait()
++{
++	FakeKext kext;
++	RgfxCompletionThread thread(&FakeKext::wait, &kext);
++	auto first = std::make_shared<RgfxReplyReader>();
++	auto next = std::make_shared<RgfxReplyReader>();
++	std::weak_ptr<RgfxReplyReader> gone = first;
++	thread.add(first);
++	thread.add(next);
++	CHECK(thread.start());
++	CHECK(eventually([&] { return kext.waitCount() >= 1; }));
++	first.reset();
++	CHECK(gone.expired());
++	kext.wake();
++	CHECK(eventually([&] { return kext.waitCount() >= 2; }));
++	kext.wake();
++	CHECK(eventually([&] { return kext.waitCount() >= 3; }));
++	CHECK(next.use_count() == 1);
++	kext.close();
++	CHECK(eventually([&] { return !thread.running() && !next->driven(); }));
++	CHECK(next->stopped());
++}
++
+ // With nobody waiting, the completion thread takes each command buffer's records as the host
+ // posts them, and the buffer's scheduled then completed handlers run in the ring's order on the
+ // queue's own completion queue (com.Metal.CompletionQueueDispatch, as Metal's), not on the
+@@ -26014,6 +26039,7 @@
+ 		test_command_buffer_keeps_once();
+ 		test_resource_ids();
+ 		test_reply_reader_arm();
++		test_completion_thread_releases_readers_before_wait();
+ 		test_reply_reader_arms_once();
+ 		test_reply_reader_holds_submitted();
+ 		test_completion_thread_runs_handlers();
