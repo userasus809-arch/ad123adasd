@@ -1162,14 +1162,20 @@ void* volume_main(void* arg) {
           have_pending = false;  // what the last client could not take is not this one's
           have_in = 0;
           fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-          // What iOS has now: a link that comes back must not wait for a change. Marked as
-          // the replay, for the app to drop it if the phone's volume is the newer one.
+          // A link that comes back must not wait for a change. A startup reading still
+          // needs the phone's answer; only a real level becomes a replay.
           if (have_last) {
             uint8_t replay[8];
-            memcpy(replay, &kVolumeReplayMagic, sizeof kVolumeReplayMagic);
-            memcpy(replay + sizeof kVolumeReplayMagic, last + sizeof kVolumeReplayMagic,
-                   sizeof replay - sizeof kVolumeReplayMagic);
-            send(client, replay, sizeof replay, MSG_DONTWAIT | MSG_NOSIGNAL);
+            memcpy(replay, last, sizeof replay);
+            uint32_t magic;
+            memcpy(&magic, replay, sizeof magic);
+            if (magic != kVolumeInitialMagic)
+              memcpy(replay, &kVolumeReplayMagic, sizeof kVolumeReplayMagic);
+            if (send(client, replay, sizeof replay, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
+                (errno == EAGAIN || errno == EWOULDBLOCK)) {
+              memcpy(pending, replay, sizeof pending);
+              have_pending = true;
+            }
           }
         }
       }
@@ -1181,13 +1187,11 @@ void* volume_main(void* arg) {
       if (n == static_cast<ssize_t>(sizeof record)) {
         uint32_t magic;
         memcpy(&magic, record, 4);
-        if (magic == kVolumeMagic) {
+        // A late initial reading cannot replace a level already sent by the phone.
+        if (magic == kVolumeMagic || (magic == kVolumeInitialMagic && !have_last)) {
           memcpy(last, record, sizeof last);
           have_last = true;
-        }
-        // Never wait on the app: a record it cannot take now is the app's to miss, not the
-        // driver's to stall on.
-        if (magic == kVolumeMagic) {
+          // Never stall the driver on a slow app.
           if (send(client, record, sizeof record, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
               memcpy(pending, record, sizeof pending);  // sent when the socket takes it
@@ -1209,6 +1213,12 @@ void* volume_main(void* arg) {
         if (have_in == static_cast<int>(sizeof inrec)) {
           uint32_t magic;
           memcpy(&magic, inrec, 4);
+          // A reply to the startup reading is conditional. A live change from either
+          // side may have superseded that reading while the reply was in flight.
+          if (magic == kVolumeInitialMagic && have_last && memcmp(last, &magic, sizeof magic) == 0) {
+            magic = kVolumeMagic;
+            memcpy(inrec, &magic, sizeof magic);
+          }
           // A volume the phone set goes to the guest, which applies it to iOS's own.
           if (magic == kVolumeMagic) {
             send(in, inrec, sizeof inrec, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -1216,6 +1226,9 @@ void* volume_main(void* arg) {
             // level from before the phone set its own.
             memcpy(last, inrec, sizeof last);
             have_last = true;
+            // A queued startup or replay is older than this answer, not a live adjustment.
+            if (have_pending && memcmp(pending, &kVolumeMagic, sizeof kVolumeMagic) != 0)
+              have_pending = false;
           }
           have_in = 0;
         }

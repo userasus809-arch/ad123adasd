@@ -209,6 +209,9 @@ int audio_open(bool cloexec);
 // changes. The app reads them from a socket beside the root (g_volume_socket).
 inline constexpr char kVolumeDevice[] = "/dev/idroid-volume";
 inline constexpr uint32_t kVolumeMagic = 0x4C564449;  // 'IDVL'
+// The iOS driver's initial reading asks the app for the phone's level. It is not a
+// user change, even if the app connects after the driver reports it.
+inline constexpr uint32_t kVolumeInitialMagic = 0x49564449;  // 'IDVI'
 // The same record, marked: the level kept while the app was away, sent to a link that comes
 // back. The app answers whose volume is newer before it reads one, and a marked record is
 // that answer's replay, to drop when the phone's was changed outside. A level of iOS's own

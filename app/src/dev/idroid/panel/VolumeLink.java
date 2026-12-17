@@ -19,17 +19,18 @@ import java.util.concurrent.LinkedBlockingQueue;
 final class VolumeLink {
     private static final int MAGIC = 0x4C564449;  // 'IDVL'
     private static final int REPLAY = 0x52564449;  // 'IDVR': the level from before the link went
+    private static final int INITIAL = 0x49564449;  // 'IDVI': the driver's startup reading
+
+    enum Kind { LIVE, REPLAY, INITIAL }
 
     interface Listener {
-        /** iOS's volume, 0..1, and whether it is a replay of the level from before the link
-         *  went (which is not an update: it may be older than the phone's own). */
-        void onVolume(float volume, boolean replay);
+        void onVolume(float volume, Kind kind);
     }
 
     private final String path;  // ikernel's socket, in this app's files directory
     private final Listener listener;
     private final Runnable onConnected;  // optional: the answer said before a record is read
-    private final LinkedBlockingQueue<Float> outgoing = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private volatile LocalSocket socket;
     private volatile Thread writer;
@@ -47,7 +48,14 @@ final class VolumeLink {
 
     /** The phone's media volume, 0..1: iOS's own follows it. */
     void set(float volume) {
-        outgoing.offer(volume);
+        set(volume, false);
+    }
+
+    /** A reply to the initial reading must not supersede a newer change. */
+    void set(float volume, boolean initial) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.putInt(initial ? INITIAL : MAGIC).putFloat(volume);
+        outgoing.offer(b.array());
     }
 
     void start() {
@@ -85,8 +93,9 @@ final class VolumeLink {
                     java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(record).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                     int magic = b.getInt();
                     float volume = b.getFloat();
-                    if (magic == MAGIC) listener.onVolume(volume, false);
-                    else if (magic == REPLAY) listener.onVolume(volume, true);
+                    if (magic == MAGIC) listener.onVolume(volume, Kind.LIVE);
+                    else if (magic == REPLAY) listener.onVolume(volume, Kind.REPLAY);
+                    else if (magic == INITIAL) listener.onVolume(volume, Kind.INITIAL);
                 }
             } catch (IOException e) {
                 // Not up yet, or gone: try again.
@@ -110,11 +119,9 @@ final class VolumeLink {
         try {
             OutputStream out = s.getOutputStream();
             while (running && socket == s) {
-                Float v = outgoing.take();
+                byte[] record = outgoing.take();
                 if (!running || socket != s) break;
-                java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                b.putInt(MAGIC).putFloat(v);
-                out.write(b.array());
+                out.write(record);
                 out.flush();
             }
         } catch (IOException | InterruptedException e) {

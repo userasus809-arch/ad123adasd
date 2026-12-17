@@ -180,10 +180,11 @@ static const char* fourcc(UInt32 v, char out[5]) {
 // to /dev/idroid-volume when it changes, and the app sets the phone's media volume to it.
 #define kVolumeMagic 0x4C564449  // 'IDVL'
 
-static void volume_report(float v) {
+#define kVolumeInitialMagic 0x49564449  // 'IDVI': the startup reading, not a change
+
+static void volume_report(float v, uint32_t magic) {
   if (gVolumeDev < 0) return;
   uint8_t r[8];
-  uint32_t magic = kVolumeMagic;
   memcpy(r, &magic, sizeof magic);
   memcpy(r + 4, &v, sizeof v);
   write(gVolumeDev, r, sizeof r);  // SIGPIPE is ignored below: a host that went is EPIPE
@@ -318,6 +319,7 @@ static void haptic_retry(void) {
 // plug-in.
 static void* volume_reader(void* arg) {
   (void)arg;
+  float observed = gVolume;  // the preference last seen, not the level just requested
   while (true) {
     haptic_retry();
     if (gVolumeDev >= 0) {
@@ -349,11 +351,15 @@ static void* volume_reader(void* arg) {
       nanosleep(&ts, NULL);
     }
     float v = system_volume();
-    if (v < 0) continue;
+    // A read immediately after system_volume_set can still return the old preference.
+    // It is not a user adjustment and must not undo the phone's level.
+    if (v < 0 || v == observed) continue;
+    bool initial = observed < 0;
+    observed = v;
     float d = v > gVolume ? v - gVolume : gVolume - v;
     if (gVolume < 0 || d > 0.002f) {
       gVolume = v;
-      volume_report(v);  // the phone follows
+      volume_report(v, initial ? kVolumeInitialMagic : kVolumeMagic);
     }
   }
   return NULL;
@@ -762,7 +768,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       pthread_mutex_lock(&gLock);
       gVolume = v;
       pthread_mutex_unlock(&gLock);
-      volume_report(v);
+      volume_report(v, kVolumeMagic);
       notify_volume_changed();
       return kAudioHardwareNoError;
     }
@@ -838,7 +844,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   if (gVolumeDev >= 0) {
 #if !IDROID_AUDIO_MAC
     gVolume = system_volume();
-    if (gVolume >= 0) volume_report(gVolume);  // what iOS has now, before the first change
+    if (gVolume >= 0) volume_report(gVolume, kVolumeInitialMagic);
 #endif
     pthread_t t;
     if (pthread_create(&t, NULL, volume_reader, NULL) == 0) pthread_detach(t);

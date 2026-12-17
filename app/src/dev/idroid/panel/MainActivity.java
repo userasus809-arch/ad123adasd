@@ -1134,14 +1134,18 @@ public final class MainActivity extends Activity {
             // The phone's level is the newer one: it is what iOS gets, and the replay of the
             // level from before it is not to be applied.
             muteReplay = true;
-            guestVolume = step / (float) maxVolume;
-            sentVolume = guestVolume;
-            saveSentVolume(guestVolume);
-            VolumeLink l = volume;
-            if (l != null) l.set(guestVolume);
+            sendPhoneVolume(step, false);
         } finally {
             linkDecided = true;  // published when the answer is out: no poll interleaves it
         }
+    }
+
+    private void sendPhoneVolume(int step, boolean initial) {
+        guestVolume = step / (float) maxVolume;
+        sentVolume = guestVolume;
+        saveSentVolume(guestVolume);
+        VolumeLink l = volume;
+        if (l != null) l.set(guestVolume, initial);
     }
 
     private void saveSentVolume(float v) {
@@ -1152,8 +1156,16 @@ public final class MainActivity extends Activity {
      * iOS's volume: the phone's media volume follows it, so the sound heard is the volume the
      * iOS HUD shows (the keys are iOS's, and its HUD is the one that appears).
      */
-    private void onGuestVolume(float v, boolean replay) {
-        if (replay) {
+    private void onGuestVolume(float v, VolumeLink.Kind kind) {
+        if (kind == VolumeLink.Kind.INITIAL) {
+            // A boot snapshot is not a key press. Start iOS at the phone's current level
+            // unless decideReturn already sent it; never set Android from the snapshot.
+            if (!mac && !watch && !muteReplay && volumeAtHide < 0)
+                sendPhoneVolume(audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC), true);
+            muteReplay = false;
+            return;
+        }
+        if (kind == VolumeLink.Kind.REPLAY) {
             if (muteReplay) {
                 muteReplay = false;  // the level from before the answer: the phone's is newer
                 return;
