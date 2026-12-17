@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 09:42:32 +0000
+Subject: [PATCH] Runtime: skip generation zero on first cache misses
+
+The first store generation has no old directory. Stop before building the g0 path or opening it. Check the exact open count before and after rollover.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: 9e66202ecdc6c3444e1b3fd03d9e0a7ede0c0432 (FengQiuFQ/MapleDroid-Next#136)
+---
+ crates/metal2vulkan-runtime/src/cache.rs       |  3 +++
+ crates/metal2vulkan-runtime/src/tests/cache.rs | 17 +++++++++++++++++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 86873d268ab6108a11626bc37f5f4d4601b00d67..da48f554191b28a57c7da556e88c5756cd05521b 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -525,6 +525,9 @@ impl Store {
+         let young = self.young()?;
+         let mut decode = Some(decode);
+         for (number, old) in [(young, false), (young.saturating_sub(1), true)] {
++            if number == 0 {
++                break; // Generation 1 has no predecessor.
++            }
+             let path = self.generation(number).join(file);
+             #[cfg(test)]
+             self.file_opens.fetch_add(1, Relaxed);
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..0dfd496f4503c63fce9f8fc2b714dbb955226094 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -227,6 +227,23 @@ fn a_record_reads_only_as_its_own_content_s() {
+     }
+ }
+ 
++#[test]
++fn a_miss_only_opens_generations_that_can_hold_an_entry() {
++    let scratch = Scratch::new("store-first-miss");
++    let store = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
++    let opens = || store.file_opens.load(Relaxed);
++    let before = opens();
++    assert_eq!(store.get(&name(9), whole), None);
++    assert_eq!(opens() - before, 1);
++    for n in 0..6 {
++        assert!(store.put(&name(n), &[n as u8; 100]));
++    }
++    assert_eq!(state(&store).young, 2);
++    let before = opens();
++    assert_eq!(store.get(&name(9), whole), None);
++    assert_eq!(opens() - before, 2);
++}
++
+ #[test]
+ fn a_hit_in_old_moves_into_young_and_outlives_the_next_generation() {
+     let scratch = Scratch::new("store-old");
