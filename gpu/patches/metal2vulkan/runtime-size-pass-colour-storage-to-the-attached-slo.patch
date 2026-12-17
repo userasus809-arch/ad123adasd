@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Mon, 14 Dec 2026 15:20:11 +0000
+Subject: [PATCH] runtime: size pass colour storage to the attached slots
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reserve through the last active slot, including holes. A one-colour
+pass previously reserved four large Targets. Append the second
+planes in the same Metal order using the same format predicate
+without collecting formats and Vulkan indices to throw them away.
+Keep each plane paired with its original attachment descriptor.
+
+Test the single-colour capacity and a two-plane target after a hole.
+On two desktop GPUs a warm 1170x2532 MSAA pass with depth/stencil
+and a resolve used two Rust allocation requests (424 bytes) during
+Pass::check instead of three (1004 bytes). Readbacks matched at
+2x and 4x with zero through three interruptions.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+iDroid: 54f51b1846ebd83d3c7ef20603170156530eaf9c (FengQiuFQ/MapleDroid-Next#45)
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 31 ++++++++++---------
+ .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
+ crates/metal2vulkan-runtime/src/tests/pass.rs | 31 +++++++++++++++++++
+ 3 files changed, 49 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 5b04f87a333154d12d03133395fe2dfff3dfea61..2214069105d094b03031c6a6c012ae4c19595f14 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1560,10 +1560,17 @@ impl Pass {
+                 return Err(Error::Refused(Refusal::OtherDevice));
+             }
+         }
+-        let mut colors = Vec::new();
++        // Target slots are large. Keep holes, but reserve only through the last texture.
++        let span = d
++            .color_attachments
++            .iter()
++            .rposition(|c| c.texture.is_some())
++            .map_or(0, |i| i + 1);
++        let mut colors = Vec::with_capacity(span);
+         let mut any_resolve = false;
+-        for (index, c) in d.color_attachments.iter().enumerate() {
++        for c in &d.color_attachments[..span] {
+             let Some(texture) = &c.texture else {
++                colors.push(None);
+                 continue;
+             };
+             mine(texture)?;
+@@ -1732,7 +1739,6 @@ impl Pass {
+                 LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
+             };
+             any_resolve |= resolve.is_some();
+-            colors.resize_with(index + 1, || None);
+             let mut t = target(
+                 texture,
+                 attachment,
+@@ -1742,7 +1748,7 @@ impl Pass {
+                 resolve,
+             )?;
+             t.ycbcr = ycbcr;
+-            colors[index] = Some(t);
++            colors.push(Some(t));
+         }
+         let z = &d.depth_attachment;
+         let depth = match &z.texture {
+@@ -2281,17 +2287,15 @@ impl Formats {
+ /// a second plane whose texture holds none; [`Error::Vulkan`] where a plane's view cannot be made;
+ /// as [`ops`].
+ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Target>, Error> {
+-    let formats: Vec<Option<PixelFormat>> = (colors.iter())
+-        .map(|t| t.as_ref().map(|t| t.texture.descriptor().pixel_format))
+-        .collect();
++    // Planes follow the colour slots in Metal index order. Only the pipeline needs
++    // their Vulkan indices; here we can append them directly without a format table.
+     let mut planes = Vec::new();
+-    for (index, _) in formats::second_plane_attachments(&formats) {
+-        let (Some(t), Some(c)) = (
+-            colors.get(index as usize).and_then(Option::as_ref),
+-            d.color_attachments.get(index as usize),
+-        ) else {
++    for (t, c) in colors.iter().zip(&d.color_attachments) {
++        let Some(t) = t else { continue };
++        let pf = t.texture.descriptor().pixel_format;
++        if formats::second_plane(pf).is_none() {
+             continue;
+-        };
++        }
+         let alpha = t.texture.object().alpha_plane();
+         let (texture, attachment) = match alpha {
+             Some(alpha) => {
+@@ -2307,7 +2311,6 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
+                 }
+             },
+         };
+-        let pf = t.texture.descriptor().pixel_format;
+         let rgba = [
+             c.clear_color.red,
+             c.clear_color.green,
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..0b03b338d5d793ca637f5c501bbd46065d2045c9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -895,6 +895,7 @@ labels! {
+     ReleaseBehindOtherWork = "release_behind_other_work",
+     RenderAnsweredEarly = "render_answered_early",
+     RenderPassFormatsInline = "render_pass_formats_inline",
++    RenderPassColourSlots = "render_pass_colour_slots",
+     RenderPassObjects = "render_pass_objects",
+     RenderPassRefusals = "render_pass_refusals",
+     RenderPassTwin = "render_pass_twin",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 3ca6962d850e23b74d34b302baafe2caaedbac15..e12ca71aa56d8ec666b234bedb657895bd649e20 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -334,6 +334,37 @@ mod on_device {
+         });
+     }
+ 
++    #[test]
++    fn every_device_keeps_colour_holes_but_no_spare_target_slots() {
++        each_device(Label::RenderPassColourSlots, |name, _, device| {
++            let make = |format| {
++                let mut d = TextureDescriptor::new(TextureType::Type2D, format, 4, 4);
++                d.usage = TextureUsage::RENDER_TARGET;
++                d.storage_mode = StorageMode::Private;
++                device.new_texture_for_views(&d).expect("a colour target")
++            };
++            let mut d = RenderPassDescriptor::default();
++            d.color_attachments[0].texture = Some(make(PixelFormat::BGRA8Unorm));
++            let check = |d: &RenderPassDescriptor| {
++                let pass = crate::pass::Pass::check(device.core(), d).expect("a pass");
++                assert_eq!(pass.colors.capacity(), pass.colors.len(), "{name}");
++                pass
++            };
++            let single = check(&d);
++            assert_eq!(single.colors.len(), 1);
++            assert!(single.planes.is_empty());
++
++            let last = &mut d.color_attachments[2];
++            last.texture = Some(make(PixelFormat::RGB10A82PXR10));
++            last.load_action = LoadAction::Load;
++            let sparse = check(&d);
++            assert_eq!(sparse.colors.len(), 3);
++            assert!(sparse.colors[1].is_none());
++            assert_eq!(sparse.planes.len(), 1);
++            assert!(sparse.planes[0].load == ash::vk::AttachmentLoadOp::LOAD);
++        });
++    }
++
+     /// Clears and stores land, loads keep, the area cuts, a slice of an array is its own; a pass
+     /// alone is one submission, three barriers and one pass where an attachment moves (a
+     /// shader-read texture's, but where a pass takes it as its own input), and one barrier, its
