@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 06:31:27 +0000
+Subject: [PATCH] Runtime: read record-sized cache hits without a heap buffer
+
+Store already knows the file length before it reads. Keep one record
+worth of bytes local to the lookup, initialized only for a fitting
+file. A larger lowering still gets its exact-sized vector. A caller
+that needs an owned file keeps the vector directly.
+
+Unlike the earlier per-store scratch experiment, this retains no
+storage and introduces no lock. Keep the length check, exact read,
+decode and promotion order. Check nested lookups, the length boundary,
+trailing data, truncation and owned reads.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: 0a990c21865813a145f9aa27b06ac865026314c5 (FengQiuFQ/MapleDroid-Next#60)
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 26 ++++++++++++----
+ .../metal2vulkan-runtime/src/tests/cache.rs   | 30 +++++++++++++++++++
+ 2 files changed, 50 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 86873d268ab6108a11626bc37f5f4d4601b00d67..12b797466dd7d609ef0e3b1b496115cb2faa064d 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -146,6 +146,7 @@ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+ use metal2vulkan::error::PartialThreadgroupsCause;
++use std::borrow::Cow;
+ use std::collections::VecDeque;
+ use std::fs::{self, File};
+ use std::io::{self, ErrorKind, Read, Write};
+@@ -524,11 +525,13 @@ impl Store {
+     ) -> Option<T> {
+         let young = self.young()?;
+         let mut decode = Some(decode);
++        // One record fits on the caller's stack. Nested lookups have their own bytes.
++        let mut small = None;
+         for (number, old) in [(young, false), (young.saturating_sub(1), true)] {
+             let path = self.generation(number).join(file);
+             #[cfg(test)]
+             self.file_opens.fetch_add(1, Relaxed);
+-            let bytes = match read_fitting(&path, &fits) {
++            let bytes = match read_fitting::<RECORD_LEN>(&path, &fits, &mut small) {
+                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                 Ok(Some(bytes)) => bytes,
+                 Ok(None) | Err(_) => return None,
+@@ -835,20 +838,31 @@ fn write_at(file: &File, buf: &[u8], at: u64) -> io::Result<()> {
+ /// The bytes of the file at `path`, where they are `len` long (any length with none); `None`
+ /// where they are not.
+ pub(crate) fn read_whole(path: &Path, len: Option<u64>) -> io::Result<Option<Vec<u8>>> {
+-    read_fitting(path, |held| len.is_none_or(|len| len == held))
++    let fits = |held| len.is_none_or(|len| len == held);
++    Ok(read_fitting::<0>(path, fits, &mut None)?.map(Cow::into_owned))
+ }
+ 
+ /// The bytes of the file at `path` where `fits` takes its length; `None` where it does not, the
+-/// file unread.
+-fn read_fitting(path: &Path, fits: impl Fn(u64) -> bool) -> io::Result<Option<Vec<u8>>> {
++/// file unread. Borrow the caller's buffer only if it holds the entire file.
++fn read_fitting<'a, const N: usize>(
++    path: &Path,
++    fits: impl Fn(u64) -> bool,
++    small: &'a mut Option<[u8; N]>,
++) -> io::Result<Option<Cow<'a, [u8]>>> {
+     let mut opened = File::open(path)?;
+     let held = opened.metadata()?.len();
+     if !fits(held) {
+         return Ok(None);
+     }
+-    let mut bytes = vec![0; usize::try_from(held).map_err(|_| ErrorKind::OutOfMemory)?];
++    let len = usize::try_from(held).map_err(|_| ErrorKind::OutOfMemory)?;
++    if len <= N {
++        let bytes = &mut small.insert([0; N])[..len];
++        opened.read_exact(bytes)?;
++        return Ok(Some(Cow::Borrowed(bytes)));
++    }
++    let mut bytes = vec![0; len];
+     opened.read_exact(&mut bytes)?;
+-    Ok(Some(bytes))
++    Ok(Some(Cow::Owned(bytes)))
+ }
+ 
+ /// The lowercase hex of `bytes`.
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..31f0c0bda205ca749bbb66d35718556c75db3b69 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -759,6 +759,36 @@ fn a_torn_file_is_a_miss_and_is_removed() {
+     assert!(store.generation(1).join(name(2)).exists());
+ }
+ 
++#[test]
++fn record_sized_lookups_read_the_exact_file_even_when_nested() {
++    let scratch = Scratch::new("store-record-size");
++    let store = Store::open(scratch.0.clone(), 1 << 20, Counters::new(), Versions::BUILT);
++    let (file, record) = record_of(7);
++    assert!(store.put(&file, &record));
++    let stage = name(9);
++    for len in [0, RECORD_LEN - 1, RECORD_LEN, RECORD_LEN + 1, 65537] {
++        let bytes = vec![0x5a; len];
++        assert!(store.put(&stage, &bytes));
++        let value = store.get(&file, |held| {
++            assert_eq!(store.get(&stage, whole).as_deref(), Some(bytes.as_slice()));
++            read_record(held, &digest(7))
++        });
++        assert_eq!(value, read_record(&record, &digest(7)));
++        let path = store.generation(1).join(&stage);
++        let read = |want| crate::cache::read_whole(&path, want).expect("read");
++        assert_eq!(read(None), Some(bytes));
++        assert_eq!(read(Some(len as u64 + 1)), None);
++    }
++    let path = store.generation(1).join(&file);
++    for len in [RECORD_LEN - 1, RECORD_LEN + 1] {
++        let mut broken = record.clone();
++        broken.resize(len, 0);
++        fs::write(&path, broken).expect("change length");
++        assert_eq!(store.get(&file, |held| read_record(held, &digest(7))), None);
++        assert!(!path.exists());
++    }
++}
++
+ /// A refusal of a partial-threadgroups variant is read back from its translation file in one
+ /// lookup, whichever marker it holds: one file opened in young, read once. A key with no file
+ /// tries each generation once, and a lowering of a marker's length is no refusal.
