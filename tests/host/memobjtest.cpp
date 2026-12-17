@@ -1297,6 +1297,35 @@ int main() {
     vm::release(peer2_va, len);
   }
 
+  // Fork preserves the parent's CoW guards; exec must forget them even when the
+  // new image starts tracking a shorter list at the same virtual addresses.
+  {
+    constexpr uint64_t src = 0x401000000ull, len = 8 * vm::kPage;
+    constexpr uint64_t dst = src + len, old = dst + len;
+    auto map = [&] {
+      if (mmap(reinterpret_cast<void*>(src), 3 * len, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        fatal("mmap exec fixture failed");
+      memobj::bump_maps_gen();
+    };
+    memobj::reset_local();
+    map();
+    if (memobj::vm_copy(src, len, dst) || memobj::vm_copy(src, len, old)) fatal("setup CoW before exec");
+    memobj::reset_lock_after_fork();
+    check(memobj::logical_prot(old, PROT_READ) & PROT_WRITE, "fork keeps inherited CoW guard");
+    memobj::reset_local();
+    map();
+    check(!memobj::on_write_fault(old), "exec drops inherited CoW guard");
+    check(memobj::vm_copy(src, len, dst) == 0 && (memobj::logical_prot(dst, PROT_READ) & PROT_WRITE) &&
+              memobj::logical_prot(old, PROT_READ) == PROT_READ && !memobj::on_write_fault(old),
+          "new CoW guards do not revive the old tail");
+    if (!memobj::on_write_fault(dst)) fatal("finish old-image CoW write");
+    memobj::reset_local();
+    if (mprotect(reinterpret_cast<void*>(dst), len, PROT_READ)) fatal("protect replacement");
+    check(!memobj::on_write_fault(dst), "exec drops completed write retries at reused addresses");
+    vm::release(src, 3 * len);
+  }
+
   cleanup_dir(path::g_shm_dir);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

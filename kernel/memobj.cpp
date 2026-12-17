@@ -1336,7 +1336,8 @@ void reset_local() {
   g_regions.reset(false);
   g_copy_busy.clear(std::memory_order_relaxed);
   new (&g_local_lock) Lock();
-  memset(g_local, 0, sizeof g_local);
+  // Readers stop at g_local_used and insertion overwrites a whole slot.
+  // Leave the inactive table pages shared instead of dirtying them at exec.
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);
