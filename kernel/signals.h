@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <pthread.h>
 #include <ucontext.h>
@@ -58,6 +59,8 @@ struct ThreadHost {
   // fast_q, and thread_get_state reads both for flavor 17 (ARM_NEON_STATE64).
   uint32_t fast_fpsr;
   uint32_t fast_fpcr;
+  // Published only while waiting for a location; signal wakes do not publish fixes.
+  std::atomic<uint32_t>* location_wait;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
