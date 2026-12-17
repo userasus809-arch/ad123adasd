@@ -59,7 +59,7 @@ final class GuestQuickActions {
     }
 
     private void updateButton() {
-        boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
+        boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, true);
         if (show && floating == null) {
             floating = new QuickButton(activity, prefs, background(24,
                     activity.getColor(R.color.quick_handle_top),
@@ -202,6 +202,7 @@ final class GuestQuickActions {
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
         bottom.addView(new HoldPower(), cell());
+        button(row(box), R.drawable.nav_kill, R.string.nav_kill, this::killIos);
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(box);
         dialog.setContentView(scroll);
@@ -211,6 +212,21 @@ final class GuestQuickActions {
         w.setLayout(dp(220), android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         dialog.show();
         updateButton();
+    }
+
+    /** Shuts iOS down and ends the app process, so the person is back in Android with no iDroid memory kept. */
+    private void killIos() {
+        if (restarting) return;
+        restarting = true;
+        close();
+        new Thread(() -> {
+            Kernel.shutdownAll();
+            activity.runOnUiThread(() -> {
+                if (!activity.isFinishing() && !activity.isDestroyed()) activity.finishAndRemoveTask();
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                        () -> android.os.Process.killProcess(android.os.Process.myPid()), 300);
+            });
+        }, "kill ios").start();
     }
 
     private void restart() {

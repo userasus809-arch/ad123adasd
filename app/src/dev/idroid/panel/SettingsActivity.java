@@ -1463,7 +1463,7 @@ public final class SettingsActivity extends Activity {
             });
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.nav_button), getString(R.string.nav_button_detail),
-                    prefs.getBoolean(QuickButton.ENABLED, false),
+                    prefs.getBoolean(QuickButton.ENABLED, true),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
         }
         if (current == Device.PHONE && MainActivity.hasPip(this)) {
