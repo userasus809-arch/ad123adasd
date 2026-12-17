@@ -1614,24 +1614,30 @@ bool matches(int i, const Value& m) {
   return true;
 }
 
-std::vector<int> match_all(const Value& m) {
-  std::vector<int> r;
+// Whether entry i matches m, and the object it then is. A hotplug slot's generation is taken
+// before the filter reads its properties and must still be the published one after: a
+// controller replaced in between is not handed out under its replacement's generation.
+bool match_object(int i, const Value& m, uint64_t& data) {
+  data = object_data(i);
+  return matches(i, m) && current_input(g_nodes[i], static_cast<uint32_t>(data >> 32));
+}
+
+std::vector<uint64_t> match_all(const Value& m) {
+  std::vector<uint64_t> r;
+  uint64_t data;
   for (size_t i = 0; i < g_nodes.size(); ++i)
-    if (matches(static_cast<int>(i), m)) r.push_back(static_cast<int>(i));
+    if (match_object(static_cast<int>(i), m, data)) r.push_back(data);
   return r;
 }
 
 // ---- per-process objects ----------------------------------------------------------------------
 
 struct Iterator {
-  std::vector<uint64_t> items;
+  std::vector<uint64_t> items;  // objects as object_data gives them
   size_t pos = 0;
   bool live = false;
 
-  explicit Iterator(const std::vector<int>& nodes) {
-    items.reserve(nodes.size());
-    for (int node : nodes) items.push_back(object_data(node));
-  }
+  explicit Iterator(std::vector<uint64_t> objects) : items(std::move(objects)) {}
 };
 ObjectList<Iterator> g_iters;
 // backboardd registers for first match, then for general interest on each
@@ -1713,8 +1719,11 @@ uint32_t object_port(int node) {
   return ipc::io_object_port(object_data(node));
 }
 
-uint32_t iterator_port(std::vector<int> items) {
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(items));
+uint32_t iterator_port(const std::vector<int>& nodes) {
+  std::vector<uint64_t> objects;
+  objects.reserve(nodes.size());
+  for (int node : nodes) objects.push_back(object_data(node));
+  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(objects)));
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -4118,10 +4127,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string ms = (rq.id == 2873 || rq.id == 2804) ? rd.cstr() : rd.inband();
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
-      std::vector<int> found = match_all(m);
+      std::vector<uint64_t> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
-      else out.ports.push_back(iterator_port(found));
+      if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(found.empty() ? 0 : ipc::io_object_port(found[0]));
+      else out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(found))));
       return true;
     }
     case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64)
@@ -4137,10 +4146,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       std::lock_guard<std::mutex> hold(g_iter_lock);
-      std::vector<int> found;
+      std::vector<uint64_t> found;
       if (header.type != 102) found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
-      size_t index = g_iters.add(found);
+      size_t index = g_iters.add(std::move(found));
       const Value* provider = m.get("IOProviderClass");
       int hid = g_keyboards[0].node >= 0 ? g_keyboards[0].node :
                 g_mice[0].node >= 0 ? g_mice[0].node : g_gamepads[0].node;

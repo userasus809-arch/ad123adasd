@@ -323,7 +323,11 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return mig::Kobj::kNone;
 }
 uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
-uint32_t io_object_port(uint64_t node) { return 0x4000 + node; }
+thread_local uint64_t g_last_io_object;  // a port name keeps no generation: what it was made for
+uint32_t io_object_port(uint64_t node) {
+  g_last_io_object = node;
+  return 0x4000 + node;
+}
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
 }  // namespace ipc
 
@@ -947,6 +951,42 @@ static void* use_services(void* arg) {
     if (ask_port(2817, mig::Kobj::kIoConnect, conn) != node) ++g_wrong_connection;  // io_connect_get_service
   }
   return nullptr;
+}
+
+// Two mice that keep replacing each other in slot 1 while another thread looks one of them up by
+// its name: each lookup must answer with that mouse's own attachment, never with the one that
+// replaced it after its properties matched. One replacement moves the generation by one, so
+// "Mouse A" only ever has generations of one parity.
+static constexpr int kReplacements = 20000;
+static const hostlink::DeviceInfo kMouseA{123, 458, 1, "6f0d4c2e-9a51-4b7e-8c3d-1e2f3a4b5c6d", "Mouse A"};
+static const hostlink::DeviceInfo kMouseB{123, 459, 1, "0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d", "Mouse B"};
+static std::atomic<bool> g_replacing{false};
+static void* replace_mice(void*) {
+  for (int i = 0; i < kReplacements; ++i)
+    hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1,
+                             .device = i & 1 ? &kMouseA : &kMouseB, .source = 3});
+  g_replacing = false;
+  return nullptr;
+}
+
+static void test_match_during_replacement() {
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &kMouseA, .source = 3});
+  std::string filter;
+  putCStr(filter, "<dict><key>Product</key><string>Mouse A</string></dict>");
+  expect("find mouse A", ask_port(2873, mig::Kobj::kIoMain, 0, filter) != ~0ull, 1);
+  const uint64_t first = ipc::g_last_io_object >> 32;
+  g_replacing = true;
+  pthread_t t;
+  pthread_create(&t, nullptr, replace_mice, nullptr);
+  int found = 0, wrong = 0;
+  while (g_replacing) {
+    if (ask_port(2873, mig::Kobj::kIoMain, 0, filter) == ~0ull) continue;  // mouse B is in
+    ++found;
+    if (((ipc::g_last_io_object >> 32) - first) & 1) ++wrong;
+  }
+  pthread_join(t, nullptr);
+  expect("lookups during replacement found mouse A", found > 0, 1);
+  expect("lookups during replacement name mouse A's own attachment", wrong, 0);
 }
 
 static void test_swap() {
@@ -1749,6 +1789,7 @@ int main() {
   hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &replacement, .source = 3});
   expect("old mouse cannot read replacement identity",
          askRec(bootMouse, "IOService", "PhysicalDeviceUniqueID", &recOol), kIOReturnNotFound);
+  test_match_during_replacement();
   expect("recursive downward IOPlatformSerialNumber",
          askRec(0, "IOService", "IOPlatformSerialNumber", &recOol), 0);
   checkStr("recursive IOPlatformSerialNumber value", recOol, "<string>F2LXJ0NN0D27</string>");
