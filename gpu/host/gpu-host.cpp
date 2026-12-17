@@ -1006,12 +1006,7 @@ class Host {
         std::vector<uint8_t> bytes;
       };
       std::vector<PendingReply> pending_replies;
-      bool copied = false;
       auto flush_control = [&]() {
-        if (copied) {
-          copy_changed_.notify_all();
-          copied = false;
-        }
         if (!pending_replies.empty()) {
           bool deferred_answered = false;
           {
@@ -1081,11 +1076,13 @@ class Host {
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           if (h.type == kPresentCopied) {
+            bool copied = false;
             {
               std::lock_guard<std::mutex> hold(present_lock_);
               auto pending = copies_.find(h.seqno);
               if (pending != copies_.end()) {
-                pending->second = CopyState::kDrawn;
+                pending->second.state = CopyState::kDrawn;
+                pending->second.changed.notify_one();
                 copied = true;
               }
             }
@@ -3520,10 +3517,11 @@ class Host {
     // while the layer is hidden that drops it.
     display_out_->note_presented();
     const uint64_t seqno = stage.posted(post_present(surface));
-    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
-                           [&] { return pending->second != CopyState::kPending; });
-    const CopyState state = pending->second;
+    auto pending = copies_.try_emplace(seqno).first;
+    auto& copy = pending->second;
+    copy.changed.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
+                          [&] { return copy.state != CopyState::kPending; });
+    const CopyState state = copy.state;
     if (frame) {
       frame->mark(FrameTrace::Notified);
       frame->state = state == CopyState::kDrawn ? "drawn" : state == CopyState::kRefused ? "refused" : "pending";
@@ -3610,8 +3608,8 @@ class Host {
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
       if (auto pending = copies_.find(seqno); pending != copies_.end()) {
-        pending->second = CopyState::kRefused;
-        copy_changed_.notify_all();
+        pending->second.state = CopyState::kRefused;
+        pending->second.changed.notify_one();
       }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
@@ -3753,8 +3751,11 @@ class Host {
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
-  std::condition_variable copy_changed_;
-  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
+  struct CopyWaiter {
+    CopyState state = CopyState::kPending;
+    std::condition_variable changed;
+  };
+  std::map<uint64_t, CopyWaiter> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
