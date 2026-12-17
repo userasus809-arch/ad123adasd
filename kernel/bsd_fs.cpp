@@ -141,9 +141,7 @@ int fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return d::EBADF_;
   host_path[n] = 0;
-  size_t rl = path::root_len();
-  if (strncmp(host_path, path::root(), rl) == 0) strcpy(out, host_path[rl] ? host_path + rl : "/");
-  else strcpy(out, host_path);
+  if (!path::strip_root(host_path, out)) strcpy(out, host_path);
   return 0;
 }
 
