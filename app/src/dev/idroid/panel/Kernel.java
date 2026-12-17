@@ -241,6 +241,14 @@ final class Kernel {
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
+        if (device == Device.PHONE && program.isEmpty() && !extra.contains("--panel-socket") && Setup.firstBoot(c)) {
+            try {
+                if (ContainerDatabase.setAsideIfZero(new File(home, "root").toPath()))
+                    Log.w(TAG, "First boot: saved zero-filled references.sqlite3 as references.sqlite3.zero");
+            } catch (IOException | SecurityException | UnsupportedOperationException e) {
+                Log.w(TAG, "Cannot check the first boot's container database", e);
+            }
+        }
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
