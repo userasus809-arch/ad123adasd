@@ -65,6 +65,7 @@ EXPECTED_HOST_ORDER = [
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
+    "semopentest",
     "displayrefreshtest",
     "displaygatetest",
     "clipboardrestoretest",

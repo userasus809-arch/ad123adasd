@@ -1198,6 +1198,63 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
   return r;
 }
 
+Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
+  char safe[256], hp[path::kMax];
+  size_t k = 0;
+  for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
+  safe[k] = 0;
+  const char* hdir = path::shm_dir();
+  mkdir(hdir, 0777);
+  snprintf(hp, sizeof hp, "%s/sem-%s", hdir, safe);
+  int lf = O_RDWR | O_CLOEXEC;
+  if (oflag & d::O_CREAT_) lf |= O_CREAT;
+  if (oflag & d::O_EXCL_) lf |= O_EXCL;
+  // Created under a private name and linked when its value is in place, so nobody
+  // opens a semaphore without one.
+  int fd = open(hp, O_RDWR | O_CLOEXEC);
+  if (fd >= 0 && (lf & O_EXCL) && (lf & O_CREAT)) { close(fd); return Sys::fail(d::EEXIST_); }
+  if (fd < 0 && (lf & O_CREAT)) {
+    static std::atomic<uint64_t> g_sem_tmp_seq{0};
+    char tmp[path::kMax + 64];
+    for (int attempt = 0; attempt < 256; ++attempt) {
+      snprintf(tmp, sizeof tmp, "%s.%d.%llu", hp, static_cast<int>(getpid()),
+               static_cast<unsigned long long>(g_sem_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+      fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+      if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0 && errno == EEXIST) errno = EIO;
+    if (fd >= 0) {
+      bool ok = pwrite(fd, &value, 4, 0) == 4 && ftruncate(fd, 4096) == 0;
+      int err = ok ? 0 : errno;
+      // (Not link(): Android's policy forbids hard links here.)
+      if (ok && syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, hp, 1 /*RENAME_NOREPLACE*/) != 0) {
+        err = errno;
+        ok = false;
+      }
+      if (!ok) {
+        close(fd);  // lost a race or failed: clean up staging file
+        unlink(tmp);
+        if (err == EEXIST && !(lf & O_EXCL)) {
+          fd = open(hp, O_RDWR | O_CLOEXEC);
+        } else {
+          fd = -1;
+          errno = err;
+        }
+      }
+    }
+  }
+  return host(fd);
+}
+
+Sys named_sem_unlink(const char* nm) {
+  char safe[256], hp[path::kMax];
+  size_t k = 0;
+  for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
+  safe[k] = 0;
+  snprintf(hp, sizeof hp, "%s/sem-%s", path::shm_dir(), safe);
+  return host(unlink(hp));
+}
+
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
@@ -1683,45 +1740,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(open(hp, d::open_flags_to_linux(static_cast<int>(a[1])) | O_CLOEXEC, static_cast<mode_t>(a[2])));
       return true;
     }
-    case B_sem_open: case B_sem_unlink: {
-      // POSIX named semaphores: a counter in a file every process can map, kept beside
-      // the shared memory objects (so they too last until the next boot). The guest's
-      // sem_t* is the descriptor.
-      const char* nm = gstr(a[0]);
-      char safe[256];
-      size_t k = 0;
-      for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
-      safe[k] = 0;
-      const char* hdir = path::shm_dir();
-      mkdir(hdir, 0777);
-      snprintf(hp, sizeof hp, "%s/sem-%s", hdir, safe);
-      if (n == B_sem_unlink) { *out = host(unlink(hp)); return true; }
-      int oflag = static_cast<int>(a[1]);
-      int lf = O_RDWR | O_CLOEXEC;
-      if (oflag & d::O_CREAT_) lf |= O_CREAT;
-      if (oflag & d::O_EXCL_) lf |= O_EXCL;
-      // Created under a private name and linked when its value is in place, so nobody
-      // opens a semaphore without one.
-      int fd = open(hp, O_RDWR | O_CLOEXEC);
-      if (fd >= 0 && (lf & O_EXCL) && (lf & O_CREAT)) { close(fd); *out = Sys::fail(d::EEXIST_); return true; }
-      if (fd < 0 && (lf & O_CREAT)) {
-        char tmp[path::kMax + 32];
-        snprintf(tmp, sizeof tmp, "%s.%d", hp, getpid());
-        fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-        if (fd >= 0) {
-          uint32_t v = static_cast<uint32_t>(a[3]);
-          bool ok = pwrite(fd, &v, 4, 0) == 4 && ftruncate(fd, 4096) == 0;
-          // (Not link(): Android's policy forbids hard links here.)
-          if (!ok || syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, hp, 1 /*RENAME_NOREPLACE*/) != 0) {
-            close(fd);  // lost a race: the other one's is the semaphore
-            unlink(tmp);
-            fd = ok ? open(hp, O_RDWR | O_CLOEXEC) : -1;
-          }
-        }
-      }
-      *out = host(fd);
+    case B_sem_open:
+      *out = named_sem_open(gstr(a[0]), static_cast<int>(a[1]), static_cast<uint32_t>(a[3]));
       return true;
-    }
+    case B_sem_unlink:
+      *out = named_sem_unlink(gstr(a[0]));
+      return true;
     case B_sem_close: *out = host(close_guest_slot(static_cast<int>(a[0]))); return true;
     case B_sem_wait: case B_sem_wait_nocancel: case B_sem_trywait: case B_sem_post: {
       void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<int>(a[0]), 0);
