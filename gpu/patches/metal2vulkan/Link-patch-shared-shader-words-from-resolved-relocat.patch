@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:01:31 +0000
+Subject: [PATCH] Link: patch shared shader words from resolved relocation
+ values
+
+Reuse the complete assignment vector on a relocation miss to fill the
+final Arc directly. Keep the checked serializer path, including the
+original error order when a symbol is missing. Leave the slot intact
+on error. A hit continues to return the previously shared words.
+
+Count resolver calls on a real module on misses and hits. Check a
+malformed offset, a later missing symbol and repeated failures.
+
+Port of 73163c2724231b2a9c87762e06046e7452609447 to 88dec0fc4.
+Refs #6
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: 0da5734f326d5b3582b9455a06c5ff40dff0e190 (FengQiuFQ/MapleDroid-Next#99)
+---
+ crates/metal2vulkan/src/pipeline/relocate.rs  |  8 ++++-
+ .../metal2vulkan/src/spirv/serialize/mod.rs   | 17 +++++++---
+ .../metal2vulkan/src/tests/relocated_once.rs  | 34 ++++++++++++++++++-
+ 3 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/pipeline/relocate.rs b/crates/metal2vulkan/src/pipeline/relocate.rs
+index 51a440cd4f07726b005463c98117d765c7af5a49..e7deafd3723fda8f0942dec400274f79f57a3149 100644
+--- a/crates/metal2vulkan/src/pipeline/relocate.rs
++++ b/crates/metal2vulkan/src/pipeline/relocate.rs
+@@ -47,7 +47,13 @@ pub fn relocated(c: &CompiledFunction, link: &impl SymbolTable) -> Result<Arc<[u
+         return Ok(words);
+     }
+     note_relocated();
+-    let words: Arc<[u32]> = relocate(a, link)?.into();
++    // The key already holds every literal in relocation order. Patch the final allocation
++    // directly so the words we keep are built from exactly those assignments.
++    let mut words: Arc<[u32]> = Arc::from(a.module.words.as_slice());
++    let mut values = assigned.iter().copied();
++    crate::spirv::serialize::write_relocations(&a.module, Arc::make_mut(&mut words), |_| {
++        values.next()
++    })?;
+     c.last_relocation().keep(assigned, &words);
+     Ok(words)
+ }
+diff --git a/crates/metal2vulkan/src/spirv/serialize/mod.rs b/crates/metal2vulkan/src/spirv/serialize/mod.rs
+index b9e5aa13c18f817202ff1456ea7ba8e2aa12ff37..d7e46e7899b1b314cbef0138fd5124e8f51cbc6e 100644
+--- a/crates/metal2vulkan/src/spirv/serialize/mod.rs
++++ b/crates/metal2vulkan/src/spirv/serialize/mod.rs
+@@ -93,16 +93,25 @@ impl SymbolTable for std::collections::BTreeMap<Symbol, u32> {
+ /// nothing but the relocation slots changes.
+ pub fn relocate(r: &RelocatableModule, link: &impl SymbolTable) -> BResult<Vec<u32>> {
+     let mut words = r.words.clone();
++    write_relocations(r, &mut words, |sym| link.resolve(sym))?;
++    Ok(words)
++}
++
++/// Patch a copy of the module, resolving each literal once in relocation order.
++pub(crate) fn write_relocations(
++    r: &RelocatableModule,
++    words: &mut [u32],
++    mut resolve: impl FnMut(&Symbol) -> Option<u32>,
++) -> BResult<()> {
+     for (sym, at) in &r.relocs {
+-        let n = link
+-            .resolve(sym)
+-            .ok_or_else(|| BuildError::Reloc(RelocRule::MissingSymbol(sym.clone())))?;
++        let n =
++            resolve(sym).ok_or_else(|| BuildError::Reloc(RelocRule::MissingSymbol(sym.clone())))?;
+         let slot = words
+             .get_mut(*at as usize)
+             .ok_or(BuildError::Reloc(RelocRule::Offset(*at)))?;
+         *slot = n;
+     }
+-    Ok(words)
++    Ok(())
+ }
+ 
+ /// Serialize a finalized module (consumes it; only the words are retained). Each kept routine
+diff --git a/crates/metal2vulkan/src/tests/relocated_once.rs b/crates/metal2vulkan/src/tests/relocated_once.rs
+index c964c03c2960a59e53e7a0ec786c9240978bb240..99d2d24a05b34fd197f749aa0f43ef9ce2e85f17 100644
+--- a/crates/metal2vulkan/src/tests/relocated_once.rs
++++ b/crates/metal2vulkan/src/tests/relocated_once.rs
+@@ -196,7 +196,21 @@ fn a_differing_link_gets_its_own_words() {
+         let assigned = crate::spirv::serialize::SymbolTable::resolve(&table, sym)?;
+         Some(assigned + u32::from(*sym == moved))
+     };
+-    let plain = relocated(&vertex, &table).expect("the plain link relocates");
++    let calls = std::cell::Cell::new(0);
++    let counted = |sym: &Symbol| {
++        calls.set(calls.get() + 1);
++        crate::spirv::serialize::SymbolTable::resolve(&table, sym)
++    };
++    let plain = relocated(&vertex, &counted).expect("the plain link relocates");
++    assert_eq!(calls.get(), artifact.module.relocs.len());
++    let missing = |_: &Symbol| None;
++    assert_eq!(
++        relocated(&vertex, &missing).unwrap_err(),
++        relocate(artifact, &missing).unwrap_err()
++    );
++    calls.set(0);
++    assert!(Arc::ptr_eq(&plain, &relocated(&vertex, &counted).unwrap()));
++    assert_eq!(calls.get(), artifact.module.relocs.len());
+     let other = relocated(&vertex, &shifted).expect("the shifted link relocates");
+     assert_ne!(
+         &plain[..],
+@@ -221,3 +235,21 @@ fn a_differing_link_gets_its_own_words() {
+          reserved literals differ between links, so a memo keyed on them is exact or it is wrong"
+     );
+ }
++
++/// A bad slot must still fail before a later missing symbol, and must not populate the cache.
++#[test]
++fn relocation_misses_preserve_the_first_error() {
++    let Some(library) = library() else { return };
++    let (vertex, _) = pair(&device(), &library);
++    let mut bad = vertex.artifact().clone();
++    bad.module.relocs[0].1 = u32::MAX;
++    let first = bad.module.relocs[0].0.clone();
++    assert!(bad.module.relocs.iter().any(|(sym, _)| sym != &first));
++    let bad = CompiledFunction::new(Arc::new(bad));
++    let all = |_: &Symbol| Some(1);
++    let only_first = |sym: &Symbol| (*sym == first).then_some(1);
++    let offset = relocate(bad.artifact(), &all).unwrap_err();
++    assert_eq!(relocated(&bad, &all).unwrap_err(), offset);
++    assert_eq!(relocated(&bad, &only_first).unwrap_err(), offset);
++    assert_eq!(relocated(&bad, &all).unwrap_err(), offset);
++}
