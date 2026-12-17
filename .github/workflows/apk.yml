@@ -52,7 +52,7 @@ permissions:
 env:
   RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
-  XCODE_VERSION: "27.2"
+  XCODE_VERSION: "26.6"
 
 jobs:
   ios-kept:
