@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 
 #include "commpage.h"
@@ -1072,7 +1073,10 @@ void shed_under_pressure() {
   // exactly while events churn.
   int64_t last = last_ns.load();
   if (now - last < 1000000000LL) return;
-  if (!last_ns.compare_exchange_strong(last, now)) return;
+  // A slow pass can cross the time slot; serialize process-private scratch and cooldowns.
+  static std::mutex scan;
+  std::unique_lock guard(scan, std::try_to_lock);
+  if (!guard || !last_ns.compare_exchange_strong(last, now)) return;
 
   long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;
@@ -1119,7 +1123,7 @@ void shed_under_pressure() {
     int tier;
     char path[256];
   };
-  static thread_local Victim victims[kMaxProcs];
+  static Victim victims[kMaxProcs];
   int n = 0;
   {
     shm::Hold h(g->lock);
