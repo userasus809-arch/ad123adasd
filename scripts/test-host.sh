@@ -88,6 +88,7 @@ HOST_TESTS="
   clipboardrestoretest
   coalitionpolicytest
   systemeventtest
+  ulockresettest
 "
 
 have_prebuilt_tests() {
@@ -218,6 +219,7 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
+  link_test ulockresettest -Wl,--wrap=syscall tests/host/ulockresettest.cpp
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -434,6 +436,12 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/systemeventtest.cpp -o build/host/systemeventtest
+fi
+# Real same-process versus fork-child private waiter reset.
+if [ "$TARGET" = local ] && [ ! -x build/host/ulockresettest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--wrap=syscall \
+    tests/host/ulockresettest.cpp -o build/host/ulockresettest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

@@ -26,6 +26,7 @@
 #include "../../kernel/lock.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/ulock_waiters.h"
 #include "../../kernel/vm.h"
 
 static std::atomic<int> g_recoveries{0};
@@ -337,10 +338,34 @@ static void test_kernel_lock_errno(int& failures) {
   if (!ok) failures++;
 }
 
+static bool unfair_waiters() {
+  trap::UlockWaiters w;
+  for (int i = 1; i <= 512; ++i) w.enter(4 * i);
+  // A full table still counts another waiter at an existing address.
+  w.enter(2048);
+  w.enter(2052);
+  w.enter(2052);
+  if (w.leave(2052) != 0 || w.leave(4) != 0) return false;
+  // Removing the first entry moved the last. Reuse the space without
+  // losing the moved count or keeping a second copy of the address.
+  w.enter(2052);
+  w.enter(2052);
+  w.enter(2048);
+  if (w.leave(2048) != 2 || w.leave(2052) != 1 || w.leave(2048) != 1) return false;
+  w.enter(8);
+  w.clear();  // after fork
+  w.enter(8);
+  return w.leave(8) == 0 && w.leave(2048) == 0;
+}
+
 int main() {
   shm::init();
   Shared* s = shm::make<Shared>();
   int failures = 0;
+  if (!unfair_waiters()) {
+    printf("unfair lock waiter counts: FAILED\n");
+    failures++;
+  }
 
   // A bad counter rate stretches both the lock spin window and guest deadlines.
   timespec before, after;
