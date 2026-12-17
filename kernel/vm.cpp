@@ -161,6 +161,22 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
 
 void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
+// The allocator has proved [p, p+n) free under Guard. Only the boundary
+// words may have other occupants. Every page in this span is new.
+void claim_free_range(uint64_t p, uint64_t n) {
+  uint64_t w = p >> 6;
+  const uint64_t bit = p & 63;
+  if (n <= 64 - bit) {
+    g_bits[w] |= (~0ull >> (64 - n)) << bit;
+  } else {
+    const uint64_t end = p + n, w_end = end >> 6;
+    if (bit) g_bits[w++] |= ~0ull << bit;
+    if (w < w_end) memset(g_bits + w, 0xff, (w_end - w) * sizeof(*g_bits));
+    if (end & 63) g_bits[w_end] |= (1ull << (end & 63)) - 1;
+  }
+  g_used_pages.fetch_add(n, std::memory_order_relaxed);
+}
+
 // Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
 // keeping the nesting range's bitmap pages untouched and shared across forks.
 void clear_outside_nesting(uint64_t lo, uint64_t hi) {
@@ -306,7 +322,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
       }
       uint64_t hit = first_used_in_range(p, n);
       if (hit == UINT64_MAX) {
-        set_range(p, n, true);
+        claim_free_range(p, n);
         return kGuestLo + p * kPage;
       }
       uint64_t next_p = hit + 1;

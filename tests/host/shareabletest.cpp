@@ -239,6 +239,24 @@ int main() {
     check(hi_hint != 0, "allocate handles hint=UINT64_MAX without wrap");
     if (hi_hint) vm::mark(hi_hint, vm::kPage, false);
 
+    // mapped_bytes excludes the nesting range normally marked by reserve_all.
+    vm::mark(vm::kNestingStart, vm::kNestingEnd - vm::kNestingStart, true);
+    constexpr uint64_t hole = vm::kGuestLo + 62 * vm::kPage;
+    const uint64_t before = vm::mapped_bytes();
+    for (uint64_t pages : {1, 2, 65, 130}) {
+      const uint64_t len = pages * vm::kPage;
+      vm::mark(hole - vm::kPage, vm::kPage, true);
+      vm::mark(hole + len, vm::kPage, true);
+      const uint64_t got = vm::allocate(len, hole, vm::kPage);
+      check(got == hole && vm::mapped_bytes() == before + len + 2 * vm::kPage,
+            "allocate counts an exact fit once across bitmap boundaries");
+      if (got) vm::mark(got, len, false);
+      check(vm::is_free(hole, len) && !vm::is_free(hole - vm::kPage, vm::kPage) &&
+                !vm::is_free(hole + len, vm::kPage) && vm::mapped_bytes() == before + 2 * vm::kPage,
+            "freeing an exact fit preserves both neighbors");
+      vm::mark(hole - vm::kPage, len + 2 * vm::kPage, false);
+    }
+
     // Trigger MAP_FAILED deterministically via RLIMIT_AS in a forked child without leaving leaks.
     bool mmap_rollback_ok = false;
     pid_t pid = fork();
