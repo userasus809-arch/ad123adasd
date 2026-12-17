@@ -13,7 +13,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 
 /**
  * This device's languages, region, clock format, appearance and text size, motion
@@ -30,14 +29,17 @@ final class Locales {
     static void apply(Context c, File root) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         if (!fwprep.exists()) return;
+        Context host = host(c);
         List<String> cmd = new ArrayList<>();
         cmd.add(fwprep.getPath());
         cmd.add("locale");
         cmd.add("-root");
         cmd.add(root.getPath());
-        // The region and format locale is the first of the user's languages: Locale.getDefault()
-        // can be a later one, the first this app has resources for.
-        LocaleList all = LocaleList.getDefault();
+        // The guest language when one is set in Settings, else Android's languages (the app's
+        // own interface language does not change the guest). The region and format locale is
+        // the first of them: Locale.getDefault() can be a later one, the first this app has
+        // resources for.
+        LocaleList all = AppLanguage.guestLocales(c);
         Locale l = all.isEmpty() ? Locale.getDefault() : all.get(0);
         cmd.add("-locale");
         cmd.add(iosLocale(l));
@@ -65,25 +67,33 @@ final class Locales {
             }
         }
         cmd.add("-hour24");
-        cmd.add(DateFormat.is24HourFormat(c) ? "yes" : "no");
-        int night = c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        cmd.add(DateFormat.is24HourFormat(host) ? "yes" : "no");
+        int night = host.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         if (night != Configuration.UI_MODE_NIGHT_UNDEFINED) {
             cmd.add("-dark");
             cmd.add(night == Configuration.UI_MODE_NIGHT_YES ? "yes" : "no");
         }
-        accessibility(c, cmd);
+        accessibility(host, cmd);
         try {
             Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-locale.log"))
                     .start();
-            if (!p.waitFor(15, TimeUnit.SECONDS)) p.destroy();
+            if (!BootWait.exited(p, 15)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep locale failed (files/fwprep-locale.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot hand Android's locale to iOS", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** The unwrapped application context: host preferences must not follow the app language. */
+    private static Context host(Context c) {
+        Context app = c.getApplicationContext();
+        if (app instanceof android.content.ContextWrapper)
+            return ((android.content.ContextWrapper) app).getBaseContext();
+        return app != null ? app : c;
     }
 
     /**

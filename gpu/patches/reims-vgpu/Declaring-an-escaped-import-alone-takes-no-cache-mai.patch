@@ -3,53 +3,56 @@ From: Sasavn <51678283+Sasavn@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:39:43 +0300
 Subject: [PATCH] Declaring an escaped import alone takes no cache maintenance
 
-metal2vulkan flushes and invalidates a declared heap for the commands that may reach it through an
-address (its patch 0042), and no longer whole for every command buffer that declares it. The
-test of patch 0016 fills a private buffer beside the declaration and expected the whole import
-to be flushed: it now expects the declaration, no CPU copy and no cache maintenance.
+An escaped non-coherent import is declared only when a command may
+reach it through an address. Check that a private fill performs no
+extra cache maintenance. Keep the checks for an unbound read and a
+possible write, which require different cache operations.
 
 Upstream-Status: Pending
 Signed-off-by: Sasavn <51678283+Sasavn@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- .../src/rt_platform/buffer.rs                 | 21 +++++++++----------
- 1 file changed, 10 insertions(+), 11 deletions(-)
+ .../reims-vgpu-vulkan/src/rt_platform/buffer.rs  | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index de3fec9315381dac5e9b9a3e05e050da0fa435e2..848640f55764c4a7ba4a4d7c57e15605a9440637 100644
+index aeff24912d6a6675f584ecf1a54726ba053e58be..b5e573728de98b281a62ac308aa7c5dffee9a991 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -7092,8 +7092,9 @@ mod tests {
+@@ -8733,9 +8733,9 @@ mod tests {
+         }
      }
  
-     /// A direct non-coherent host-pointer import whose buffer escapes (`escaped_copy`) is
--    /// declared to rt via `use_heap` at its process's commits (so address-only GPU reads/writes
+-    /// A direct non-coherent host-pointer import whose buffer escapes (`escaped_copy`) is
+-    /// declared to rt via `use_heap` at commits with unbound writes (so address-only GPU accesses
 -    /// receive full submission flush and completion invalidate) without triggering CPU copy-in.
-+    /// declared to rt via `use_heap` at its process's commits without triggering CPU copy-in. The
-+    /// declaration alone costs no cache maintenance: rt flushes and invalidates a declared block for
-+    /// the commands that may reach it through an address, and a fill of a private buffer does not.
++    /// A private fill does no cache maintenance for an escaped non-coherent import. An
++    /// address-only read flushes the import. A possible write also invalidates it. None of
++    /// these commits needs a CPU copy.
      #[test]
      fn an_escaped_non_coherent_import_is_declared_to_rt_at_commit_on_vulkan() {
          use super::super::copied::{COMMITS_CODES, DECLARATIONS_CODE, DECLARING_COMMITS_CODE};
-@@ -7154,15 +7155,13 @@ mod tests {
-             before_copied_commits,
-             "direct non-coherent import triggers zero CPU copy-in commits"
+@@ -8778,6 +8778,11 @@ mod tests {
+         escapes.add(&escaped.expect("non-coherent import escaped handle"));
+         let codes = [DECLARATIONS_CODE, DECLARING_COMMITS_CODE];
+         let before_blit = codes.map(counted);
++        let maintenance = || {
++            let m = device.rt().counters().metrics();
++            (m.shared_flushed_bytes, m.shared_invalidated_bytes)
++        };
++        let before_fill = maintenance();
+         let fill = BlitCmd::FillBuffer {
+             buffer: &private,
+             range: NsRange::new(0, 64),
+@@ -8789,6 +8794,11 @@ mod tests {
+             before_blit,
+             "a private fill reaches no escaped block"
          );
--        assert!(
--            after_metrics.shared_flushed_bytes - before_metrics.shared_flushed_bytes
--                >= len.to_u64(),
--            "submission flushed escaped non-coherent import"
--        );
--        assert!(
--            after_metrics.shared_invalidated_bytes - before_metrics.shared_invalidated_bytes
--                >= len.to_u64(),
--            "completion invalidated escaped non-coherent import"
 +        assert_eq!(
-+            [
-+                after_metrics.shared_flushed_bytes - before_metrics.shared_flushed_bytes,
-+                after_metrics.shared_invalidated_bytes - before_metrics.shared_invalidated_bytes,
-+            ],
-+            [0, 0],
++            maintenance(),
++            before_fill,
 +            "an import that no command reaches by address takes no cache maintenance"
-         );
-         assert_eq!(
-             after_metrics.shared_coherence_failures - before_metrics.shared_coherence_failures,
++        );
+ 
+         let (sum_args, argwrite) = unbound_pipelines(&device);
+         let address = buffer.gpu_address().to_le_bytes();

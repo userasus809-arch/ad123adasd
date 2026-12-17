@@ -81,10 +81,10 @@ index 427001d8ccea1994cf4cc95ef4a99a889992a1bc..ba8f279ca128e5765832f43b97607bc8
  			size_t i = base;
  			const size_t end = base + n;
 diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
-index 3aa9116b2df56bb49f846f3ee2d27987fe54d4b8..afaed0020f42e62e64d06fce47456011f75b6a9c 100644
+index 147edc0faf00fe804427bdd18c6a5c644c8a7a24..4701387d05b7d66f8bab6bd63b7b031836d76691 100644
 --- a/guest/bundle/tests/serializer_tests.cpp
 +++ b/guest/bundle/tests/serializer_tests.cpp
-@@ -4594,6 +4594,25 @@ void test_memory_shadow()
+@@ -4739,6 +4739,25 @@ void test_memory_shadow()
  	}
  	CHECK(!RgfxMemoryShadow::anyLive());
  

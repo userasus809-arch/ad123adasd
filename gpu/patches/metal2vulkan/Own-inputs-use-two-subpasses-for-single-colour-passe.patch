@@ -25,7 +25,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  2 files changed, 9 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 41b5a11b526e351b001668dff092a9a9d1244ed7..4374d3489ce6dc9dc276305bba75f9b416bdce29 100644
+index f05a31589b723458b20bef9b05bdd50dd6c2e993..c9875c40397527c277d42bfd397ea24b1bcd56c7 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -10,7 +10,7 @@
@@ -37,7 +37,7 @@ index 41b5a11b526e351b001668dff092a9a9d1244ed7..4374d3489ce6dc9dc276305bba75f9b4
  //!   attachments prepends an empty subpass 0 that references the pass's attachments and feeds the
  //!   drawing subpass (subpass 1) through a by-region dependency, so attachment loads complete in
  //!   subpass 0 and tile-based renderers stay on their on-chip tile path across load and input
-@@ -193,7 +193,7 @@ impl Shape {
+@@ -212,7 +212,7 @@ impl Shape {
      }
  
      /// Whether this render pass object prepends an empty subpass 0 before its drawing subpass:
@@ -46,7 +46,7 @@ index 41b5a11b526e351b001668dff092a9a9d1244ed7..4374d3489ce6dc9dc276305bba75f9b4
      ///
      /// Single-sample passes have no resolve attachments, so a pipeline's compatibility object and
      /// each pass's object keep identical attachment references across both subpasses (Vulkan 1.4,
-@@ -202,7 +202,7 @@ impl Shape {
+@@ -221,7 +221,7 @@ impl Shape {
      /// path across load and `subpassLoad`.
      pub(crate) fn two_subpasses(&self) -> bool {
          self.inputs.is_some()
@@ -56,10 +56,10 @@ index 41b5a11b526e351b001668dff092a9a9d1244ed7..4374d3489ce6dc9dc276305bba75f9b4
              && self.depth_stencil_resolve.is_none()
              && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index 7ca4e6c5ec1a6ff64a0259793a0a16ace421e273..241eaa7f47db30c7f406b64523001c249770be85 100644
+index 4d58e16d4b4a2f24a9144d4e4f7eb3bcf676f2f5..edfbc5d414cf4cdc603b4a59096284ef5348ee0f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-@@ -66,7 +66,7 @@ fn the_no_inputs_form_takes_no_input() {
+@@ -80,7 +80,7 @@ fn the_no_inputs_form_takes_no_input() {
  }
  
  #[test]
@@ -68,7 +68,7 @@ index 7ca4e6c5ec1a6ff64a0259793a0a16ace421e273..241eaa7f47db30c7f406b64523001c24
      let one = |colors: &[vk::Format]| Form {
          colors: colors.to_vec(),
          planes: 0,
-@@ -74,13 +74,17 @@ fn single_sample_multi_colour_own_inputs_takes_two_subpasses() {
+@@ -88,13 +88,17 @@ fn single_sample_multi_colour_own_inputs_takes_two_subpasses() {
          stencil: D,
          samples: vk::SampleCountFlags::TYPE_1,
      };

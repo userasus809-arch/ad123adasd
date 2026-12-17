@@ -24,14 +24,14 @@ exact in f32 below 2^22. One form on every device, with no arms to count.
 A runtime sampler's, an argument buffer's, a linear and a normalized
 sampler's sample keep the operand or the arms, and their bound.
 
-SEMANTICS_VERSION 2469 -> 2470: of the golden table's fixtures only
-engine/px_edges's pe_nearest_white_dynamic is emitted otherwise; its
-cells are not blessed here (the bless needs macOS's metal-as).
+SEMANTICS_VERSION 2476 -> 2477. The series regenerates the shader table
+after this change.
 
 Upstream-Status: Pending
 Signed-off-by: Marne Kismann <marne.kismann@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01KF7RSURXhJPw1Ap1nCg61w
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/metal2vulkan-runtime/README.md         |  3 +-
  .../src/tests/filter_nest.rs                  | 75 +++++++++++++---
@@ -45,10 +45,10 @@ Claude-Session: https://claude.ai/code/session_01KF7RSURXhJPw1Ap1nCg61w
  9 files changed, 254 insertions(+), 32 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index f01598ad23712cd2bdecefc79cc0a3472527350c..db7edfea95cfae4b19eafc3ffcf816ea047869c0 100644
+index 06b5383552d8071c60d9739f047179936cc113c8..688d81eb3e617438a4080da554c0a96cc2e1e3fb 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -5423,7 +5423,8 @@ cache is answered compile-required on both.
+@@ -5808,7 +5808,8 @@ cache is answered compile-required on both.
    compile time: on NVIDIA's driver one fragment function's 255 branches took 193 s to create on an
    RTX 3090, against 80 ms with the operand. Intel's Windows driver for the UHD 630 (101.2145)
    does not list `VK_KHR_maintenance8`, so it takes the branch; its compile time there is not
@@ -198,10 +198,10 @@ index cebfa9f662f787e35d10dd698b7440426776e23c..5f31cabf6897b31fee55e4be25b163fe
          };
          let instance = crate::tests::validation::instance(&[]);
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 7713735d6d0ca04fd8a2f563a4a3842854f9ab11..114039b66a340c0d95e469a3ae95647ad45786f8 100644
+index 74a57d8496512617355752b311b914edb27aba1d..008dfc7589b91a6edd3f9987e0ae775aea79128f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -480,6 +480,8 @@ labels! {
+@@ -499,6 +499,8 @@ labels! {
      FetchStorage = "fetch_storage",
      FetchSurface = "fetch_surface",
      FilterNest = "filter_nest",
@@ -211,15 +211,15 @@ index 7713735d6d0ca04fd8a2f563a4a3842854f9ab11..114039b66a340c0d95e469a3ae95647a
      FlatCenter = "flat_center",
      FloatDepthUpload = "float_depth_upload",
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0ae222b522a99749fb37abd945470c7daca1e69e..2be8a45567a5e1412612382b55e3b5dfc2c287e2 100644
+index a2cd9dbf6af957d881959312e3a9d224fc11ff06..5f937cd0eb897920b4ae82b863afbf702bb25267 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2469;
-+pub const SEMANTICS_VERSION: u32 = 2470;
+-pub const SEMANTICS_VERSION: u32 = 2476;
++pub const SEMANTICS_VERSION: u32 = 2477;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -237,10 +237,10 @@ index 6fabc3ec2d7b241021c961198d0f78ca8c3a3269..355428af5ad5ec93e28d356dc8ae42a9
              Some((super::emit::metal_offset(cx, fb, *v, lanes)?, lanes)),
          ),
 diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
-index e8f7686ce20fcac95fb5877767ca32946ed325af..e1c4c9e40b2e969a5ce0dc88588351a190645537 100644
+index 9a11c55aa89646cfbe86580394b798daed287961..8b697539cf6d1fd8589d222b24fec775208ee683 100644
 --- a/crates/metal2vulkan/src/lower/sampler/emit.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
-@@ -1358,6 +1358,9 @@ pub(super) enum Centre {
+@@ -1370,6 +1370,9 @@ pub(super) enum Centre {
      None,
      /// Its texel's centre, `floor(x) + 0.5`.
      Texel,
@@ -250,7 +250,7 @@ index e8f7686ce20fcac95fb5877767ca32946ed325af..e1c4c9e40b2e969a5ce0dc88588351a1
      /// Its texel's centre where `bool` `c` holds, else the coordinate as given.
      TexelWhere(SValue),
  }
-@@ -1373,7 +1376,18 @@ pub(super) fn centre(
+@@ -1385,7 +1388,18 @@ pub(super) fn centre(
  ) -> BResult<Centre> {
      Ok(match s.position {
          PixelPosition::Scaled => Centre::None,
@@ -270,7 +270,7 @@ index e8f7686ce20fcac95fb5877767ca32946ed325af..e1c4c9e40b2e969a5ce0dc88588351a1
          PixelPosition::TexelBySpec => {
              let Pixel::Spec(_) = s.pixel else {
                  return Err(cx.fail("a specialized texel centre without a runtime sampler slot"));
-@@ -1416,7 +1430,7 @@ fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SVal
+@@ -1428,7 +1442,7 @@ fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SVal
  }
  
  /// The plane coordinate `x` (`lanes` floats) placed at `centre`: `floor(x) + 0.5` is exact wherever
@@ -279,7 +279,7 @@ index e8f7686ce20fcac95fb5877767ca32946ed325af..e1c4c9e40b2e969a5ce0dc88588351a1
  fn placed(fb: &mut FunctionBuilder<'_>, x: SValue, lanes: u8, centre: Centre) -> BResult<SValue> {
      let half = |fb: &mut FunctionBuilder<'_>| f32_splat(fb, 0.5f32.to_bits(), lanes);
      match centre {
-@@ -1426,6 +1440,12 @@ fn placed(fb: &mut FunctionBuilder<'_>, x: SValue, lanes: u8, centre: Centre) ->
+@@ -1438,6 +1452,12 @@ fn placed(fb: &mut FunctionBuilder<'_>, x: SValue, lanes: u8, centre: Centre) ->
              let h = half(fb)?;
              fb.binary(BinOp::FAdd, floor, h)
          }
@@ -292,7 +292,7 @@ index e8f7686ce20fcac95fb5877767ca32946ed325af..e1c4c9e40b2e969a5ce0dc88588351a1
          Centre::TexelWhere(c) => {
              let at = placed(fb, x, lanes, Centre::Texel)?;
              fb.select(c, at, x)
-@@ -1483,7 +1503,8 @@ pub(super) fn layered(
+@@ -1495,7 +1515,8 @@ pub(super) fn layered(
  /// The texel offset operand of `o` on a `lanes`-component plane: a constant's `ConstOffset`, a
  /// dynamic one's `Offset` as Metal reads it, which an armed offset arms
  /// (`FunctionBuilder::arm_offset`, [`arm_selector`]): every access it is the operand of becomes
@@ -302,7 +302,7 @@ index e8f7686ce20fcac95fb5877767ca32946ed325af..e1c4c9e40b2e969a5ce0dc88588351a1
  pub(super) fn offset_operands(
      cx: &mut EmitCx<'_>,
      fb: &mut FunctionBuilder<'_>,
-@@ -1507,7 +1528,7 @@ pub(super) fn offset_operands(
+@@ -1519,7 +1540,7 @@ pub(super) fn offset_operands(
              }
              ops.offset = Some(value);
          }
@@ -311,7 +311,7 @@ index e8f7686ce20fcac95fb5877767ca32946ed325af..e1c4c9e40b2e969a5ce0dc88588351a1
      }
      Ok(())
  }
-@@ -1961,7 +1982,7 @@ fn pixel_fetch(
+@@ -1973,7 +1994,7 @@ fn pixel_fetch(
              let k = const_offset(fb, k)?;
              texel = fb.binary(BinOp::IAdd, texel, k)?;
          }

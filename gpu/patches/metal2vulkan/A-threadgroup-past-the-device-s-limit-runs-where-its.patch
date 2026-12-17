@@ -60,10 +60,10 @@ index 4901d43f59d7e0a500760dd67f1655d4ece7c0dc..100651232c4f27f3167b098aa202126a
      }
      Ok(())
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index e5d15e950f8af2fa52ced476485d037e26c229e5..1de053a74c2e74776f6c90949328fbda6d8e351f 100644
+index 2a518cb360195ca1a92207d7d97e9762e1552b1f..13239a96132576cfa54564882b834f1997646b78 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -3000,14 +3000,17 @@ impl Compiled {
+@@ -3045,14 +3045,17 @@ impl Compiled {
          need: Need<'_>,
      ) -> Option<(&Kernel, Module, [u32; 3], Lengths)> {
          let interface = &self.whole.interface;
@@ -84,10 +84,10 @@ index e5d15e950f8af2fa52ced476485d037e26c229e5..1de053a74c2e74776f6c90949328fbda
              return None;
          }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 4ffe86906f8cbadc75f1249e602c51d227a4d3cc..02627dca32e18bd4e48dc70454fc20e78238262c 100644
+index ebbbf455487a3131a024e221904d8b5b4c49a1d6..47df7ed1236a87910820e095a6988e3d99d01beb 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -921,6 +921,7 @@ labels! {
+@@ -977,6 +977,7 @@ labels! {
      StorageLevelsDraw = "storage_levels_draw",
      StorageLevelsDropped = "storage_levels_dropped",
      StorageLevelsFull = "storage_levels_full",

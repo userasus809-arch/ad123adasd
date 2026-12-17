@@ -18,7 +18,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  2 files changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 40ba9c3b42e147a3a5bfea9363b68897e031f570..f8f58aa3b75638bb2ea6f3213273cfe5e63b93d8 100644
+index 976aba2600a7166611c30a595286ad4bf7f5c8fb..3ad3dec0238d4622818460d36443f335ec75c0ff 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -276,6 +276,9 @@ pub(crate) struct Core {
@@ -31,7 +31,7 @@ index 40ba9c3b42e147a3a5bfea9363b68897e031f570..f8f58aa3b75638bb2ea6f3213273cfe5
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -1116,6 +1119,7 @@ impl Device {
+@@ -1195,6 +1198,7 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -40,10 +40,10 @@ index 40ba9c3b42e147a3a5bfea9363b68897e031f570..f8f58aa3b75638bb2ea6f3213273cfe5
              ticks,
              calibrated,
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index a1d976fd632f39ca4627c6264f8a209584b80384..41b5a11b526e351b001668dff092a9a9d1244ed7 100644
+index 42a296fdd1664e8ac4f91939f4b2a60829e3e619..f05a31589b723458b20bef9b05bdd50dd6c2e993 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -280,7 +280,7 @@ impl Shape {
+@@ -297,7 +297,7 @@ impl Shape {
                  .depth_stencil_resolve_attachment(resolved);
              subpass = subpass.push_next(&mut resolve);
          }

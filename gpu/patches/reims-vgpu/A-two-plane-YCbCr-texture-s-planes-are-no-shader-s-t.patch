@@ -16,7 +16,7 @@ Signed-off-by: asasdsad <3273916109@qq.com>
  1 file changed, 20 insertions(+), 2 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-index 1012851474a114cf091346ce97f9c98a72d78acc..7a76f39129c93f77022a395ded3728f15f7c3b2c 100644
+index a24fb34fd7fb7e178603cd5ddec1f8cf4ec26002..9051544912f994c4763aaf808a8034570411de38 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
 @@ -290,6 +290,11 @@ pub struct RtTexture {
@@ -31,7 +31,7 @@ index 1012851474a114cf091346ce97f9c98a72d78acc..7a76f39129c93f77022a395ded3728f1
      /// The descriptor's `protectionOptions`, 0 where none was set.
      protection_options: u64,
      /// Its index where it is one of the platform's own ([`OwnIndices`]), which its drop gives
-@@ -457,9 +462,10 @@ impl RtTexture {
+@@ -464,9 +469,10 @@ impl RtTexture {
  
      /// Whether a shader can write it, bound to a slot: of shader-write or shader-atomic usage,
      /// which `Unknown` answers too (the module's docs, "Answers"). rt makes a texture of no
@@ -44,7 +44,7 @@ index 1012851474a114cf091346ce97f9c98a72d78acc..7a76f39129c93f77022a395ded3728f1
      }
  
      /// Makes it a tiled texture, taking its bytes as `tiled` says (`super::tiled`): once, as
-@@ -623,6 +629,7 @@ impl RtObj<RtTexture> {
+@@ -643,6 +649,7 @@ impl RtObj<RtTexture> {
              device: self.device.clone_ref(),
              options: self.options,
              usage,
@@ -52,7 +52,7 @@ index 1012851474a114cf091346ce97f9c98a72d78acc..7a76f39129c93f77022a395ded3728f1
              protection_options: self.protection_options,
              own,
              purgeable: purgeable_state(),
-@@ -962,6 +969,15 @@ fn answered(
+@@ -996,6 +1003,15 @@ fn answered(
          0 => UNKNOWN_ANSWERS,
          usage => usage & !DROPPED,
      };
@@ -68,7 +68,7 @@ index 1012851474a114cf091346ce97f9c98a72d78acc..7a76f39129c93f77022a395ded3728f1
      if let Err(error) = &made {
          let what = TextureDetail { desc, options };
          super::unbuilt::refusal_detail(sel, error, Some(&what));
-@@ -974,6 +990,7 @@ fn answered(
+@@ -1008,6 +1024,7 @@ fn answered(
          device: device.clone_ref(),
          options: tracked(options),
          usage,
@@ -76,7 +76,7 @@ index 1012851474a114cf091346ce97f9c98a72d78acc..7a76f39129c93f77022a395ded3728f1
          protection_options: desc.protection_options.unwrap_or(0),
          own,
          purgeable: purgeable_state(),
-@@ -1040,6 +1057,7 @@ pub(super) fn drawable(
+@@ -1075,6 +1092,7 @@ pub(super) fn drawable(
          device: device.clone_ref(),
          options: tracked(STORAGE_PRIVATE),
          usage: USAGE_RENDER_TARGET,

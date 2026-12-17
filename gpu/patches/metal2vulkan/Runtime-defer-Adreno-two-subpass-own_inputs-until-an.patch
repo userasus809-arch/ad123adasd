@@ -34,21 +34,23 @@ Test: lazy_own_inputs_skips_two_subpasses_when_unused_and_upgrades_on_demand.
 
 Upstream-Status: Pending
 Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/command.rs    |  20 ++
+ crates/metal2vulkan-runtime/src/command.rs    |  23 ++
  crates/metal2vulkan-runtime/src/pass.rs       |   6 +
- crates/metal2vulkan-runtime/src/render.rs     |  10 +
- .../src/render_encoder.rs                     | 183 ++++++++++++--
- .../metal2vulkan-runtime/src/render_pass.rs   |  42 +++-
+ crates/metal2vulkan-runtime/src/render.rs     |   8 +
+ .../src/render_encoder.rs                     | 192 +++++++++++++--
+ .../metal2vulkan-runtime/src/render_pass.rs   |  38 ++-
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- .../src/tests/render_pass.rs                  | 223 +++++++++++++++++-
- 7 files changed, 466 insertions(+), 19 deletions(-)
+ .../src/tests/pass_counts.rs                  |   7 +-
+ .../src/tests/render_pass.rs                  | 221 ++++++++++++++++++
+ 8 files changed, 476 insertions(+), 20 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 7a8ff4eaee9fa91825357e64d2a80b615fa905fa..4399c6e38b499fcf06924cc6bb3cc6ff45897bda 100644
+index e28516e722ebb357a52ac0163d420ca777151766..be7682ac38825771df3578abf2d2fb35bc5e2328 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -305,6 +305,9 @@ pub(crate) struct Building {
+@@ -316,6 +316,9 @@ pub(crate) struct Building {
      handlers: Handlers,
      /// A failed secondary cannot be executed. endEncoding has no error return, so fail commit.
      secondary_error: Option<vk::Result>,
@@ -58,7 +60,7 @@ index 7a8ff4eaee9fa91825357e64d2a80b615fa905fa..4399c6e38b499fcf06924cc6bb3cc6ff
      /// Whether the first command buffer began: the pair was taken, and where one was, the start
      /// timestamp recorded.
      started: bool,
-@@ -672,6 +675,7 @@ impl CommandBuffer {
+@@ -689,6 +692,7 @@ impl CommandBuffer {
                              completed: Vec::new(),
                          },
                          secondary_error: None,
@@ -66,7 +68,7 @@ index 7a8ff4eaee9fa91825357e64d2a80b615fa905fa..4399c6e38b499fcf06924cc6bb3cc6ff
                          started: false,
                          stamps: None,
                          owed: None,
-@@ -1404,6 +1408,9 @@ impl Building {
+@@ -1484,6 +1488,9 @@ impl Building {
                  result,
              });
          }
@@ -76,7 +78,7 @@ index 7a8ff4eaee9fa91825357e64d2a80b615fa905fa..4399c6e38b499fcf06924cc6bb3cc6ff
          if self.nothing_for_gpu() {
              return Ok(());
          }
-@@ -1488,6 +1495,19 @@ impl Building {
+@@ -1568,6 +1575,22 @@ impl Building {
          Some(secondary)
      }
  
@@ -86,7 +88,10 @@ index 7a8ff4eaee9fa91825357e64d2a80b615fa905fa..4399c6e38b499fcf06924cc6bb3cc6ff
 +        let latched = match error {
 +            Error::Vulkan { call, result } => (call, result),
 +            _ => {
-+                debug_assert!(false, "deferred pass error must be Error::Vulkan: {error:?}");
++                debug_assert!(
++                    false,
++                    "deferred pass error must be Error::Vulkan: {error:?}"
++                );
 +                ("vkCreateFramebuffer", vk::Result::ERROR_UNKNOWN)
 +            }
 +        };
@@ -97,10 +102,10 @@ index 7a8ff4eaee9fa91825357e64d2a80b615fa905fa..4399c6e38b499fcf06924cc6bb3cc6ff
      /// bindings are undefined across vkCmdExecuteCommands.
      pub(crate) fn end_secondary(
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 3fe182ece233b4d69bf0eea6ef91209de412fc07..c76ad983aa993cf2c1d755a8c3e808bea7bbbb64 100644
+index 867846e4888b617077b714ec0e4b13aa2142536a..0fa01b2ad30a266ab03622d79d07827a310f6a19 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -482,6 +482,12 @@ pub struct RenderPassDescriptor {
+@@ -483,6 +483,12 @@ pub struct RenderPassDescriptor {
      /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
      /// stand-in copies). `None` renders the full pass reach.
      pub render_area_hint: Option<[u32; 4]>,
@@ -114,10 +119,10 @@ index 3fe182ece233b4d69bf0eea6ef91209de412fc07..c76ad983aa993cf2c1d755a8c3e808be
  
  impl RenderPassDescriptor {
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 608d326141b7cc2ef075a17bb87b87b636b18420..6906c6b2db97a74ad4c1eeb56db068835fa340aa 100644
+index ad6d3f2b5817dc2afd94fab43e45517ef01aea2b..a74ef4722aeec42d67bb64030d2aa6b70d35da8b 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3645,6 +3645,16 @@ impl RenderPipelineState {
+@@ -4046,6 +4046,14 @@ impl RenderPipelineState {
          self.inner.compiled.indirect
      }
  
@@ -126,19 +131,17 @@ index 608d326141b7cc2ef075a17bb87b87b636b18420..6906c6b2db97a74ad4c1eeb56db06883
 +    /// fragment textures.
 +    pub fn uses_own_inputs(&self) -> bool {
 +        let draws = &self.inner.compiled.draws;
-+        !draws.fetched.is_empty()
-+            || draws.needs_own_inputs
-+            || !draws.in_place_colors.is_empty()
++        !draws.fetched.is_empty() || draws.needs_own_inputs || !draws.in_place_colors.is_empty()
 +    }
 +
      /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
      /// rule (the threads of the descriptor's required size, else its maximum, else the object
      /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100c6f529a6 100644
+index 024b65639f9116e683e42decf0ad3cf2274b4eaa..5c78477486552c8121b346cf35436421dc530972 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -940,6 +940,10 @@ pub struct RenderCommandEncoder {
+@@ -954,6 +954,10 @@ pub struct RenderCommandEncoder {
      /// The command buffer the pass records into, initially a secondary for optional stores.
      command: vk::CommandBuffer,
      deferred: Option<Deferred>,
@@ -149,7 +152,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
      /// The vertex function's argument tables, then the fragment function's, then a mesh state's
      /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
      tables: [Tables; TABLES],
-@@ -1111,6 +1115,7 @@ impl CommandBuffer {
+@@ -1129,6 +1133,7 @@ impl CommandBuffer {
                  command,
                  deferred,
                  visibility,
@@ -157,7 +160,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
              }) => {
                  let [width, height] = pass.area;
                  let begun = deferred.is_some();
-@@ -1124,6 +1129,7 @@ impl CommandBuffer {
+@@ -1142,6 +1147,7 @@ impl CommandBuffer {
                      building: Some(building),
                      command,
                      deferred,
@@ -165,7 +168,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
                      tables: std::array::from_fn(|_| Tables::new()),
                      memoryless: false,
                      pipeline: None,
-@@ -1209,6 +1215,7 @@ struct Recording {
+@@ -1227,6 +1233,7 @@ struct Recording {
      command: vk::CommandBuffer,
      deferred: Option<Deferred>,
      visibility: Option<Lent<Buffer>>,
@@ -173,20 +176,20 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
  }
  
  /// How the begin of a pass of Vulkan render area `reach` reaches its attachment `t`
-@@ -1277,7 +1284,11 @@ fn begin(
+@@ -1307,7 +1314,11 @@ fn begin(
          }
      }
      // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
 -    if !core.feedback_loop {
 +    // On Adreno (`adreno_two_subpasses`), eligible inline passes defer choosing `own_inputs`
 +    // (two subpasses) vs `no_inputs` (one subpass) until a draw actually needs in-place reads.
-+    let can_upgrade_own_inputs = !core.feedback_loop
-+        && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
++    let can_upgrade_own_inputs =
++        !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
 +    if !core.feedback_loop && !can_upgrade_own_inputs {
          pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
      }
      // The attachments, and where the pass resolves the resolve textures, which the pass writes:
-@@ -1545,6 +1556,7 @@ fn begin(
+@@ -1579,6 +1590,7 @@ fn begin(
              command: secondary,
              deferred: Some(Deferred::MayDiscard),
              visibility,
@@ -194,7 +197,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          });
      }
      Ok(Recording {
-@@ -1552,6 +1564,7 @@ fn begin(
+@@ -1586,6 +1598,7 @@ fn begin(
          command,
          deferred: None,
          visibility,
@@ -202,7 +205,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
      })
  }
  
-@@ -2801,7 +2814,7 @@ impl RenderCommandEncoder {
+@@ -2838,7 +2851,7 @@ impl RenderCommandEncoder {
          if mode == VisibilityResultMode::Disabled {
              // A mode's query ends inside the rendering, begun for it where no draw began it.
              if self.results.open() {
@@ -211,7 +214,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
              }
              // SAFETY: the command buffer is inside the pass's rendering where a segment is open,
              // and keeps the query's pool until it retires.
-@@ -2838,7 +2851,7 @@ impl RenderCommandEncoder {
+@@ -2875,7 +2888,7 @@ impl RenderCommandEncoder {
          let query = self.building().take_query()?;
          // The mode before ends inside the rendering, begun for it where no draw began it.
          if self.results.open() {
@@ -220,7 +223,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          }
          let building = (self.building.as_deref_mut())
              .expect("an encoder holds its command buffer's recording until it ends");
-@@ -3193,7 +3206,7 @@ impl RenderCommandEncoder {
+@@ -3280,7 +3293,7 @@ impl RenderCommandEncoder {
      /// mark pending writes stale in case a fetched attachment uses a shadow.
      fn order_fetch_split(&mut self) -> Result<(), Error> {
          // The first split must order the load even before the first draw has begun rendering.
@@ -229,7 +232,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          if self.drew {
              self.shadowed.iter_mut().for_each(Shadowed::barrier);
          }
-@@ -3273,7 +3286,7 @@ impl RenderCommandEncoder {
+@@ -3360,7 +3373,7 @@ impl RenderCommandEncoder {
          let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
          // Before its attachments' layouts change below, which the next begin names.
          if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
@@ -238,7 +241,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          }
          let mut images = Vec::new();
          for m in &moves {
-@@ -4260,6 +4273,14 @@ impl RenderCommandEncoder {
+@@ -4352,6 +4365,14 @@ impl RenderCommandEncoder {
          // Restart before the list to store and reload the attachments. On Adreno 750 this
          // avoids black edges on in-place reads, without copying attachments per triangle.
          // Skip draws whose shaders can observe the split or whose results prevent it.
@@ -253,7 +256,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          let separate_fetch_triangles = self.own_inputs()
              && !self.core.raster_order
              && self.pass.samples == vk::SampleCountFlags::TYPE_1
-@@ -4389,6 +4410,14 @@ impl RenderCommandEncoder {
+@@ -4481,6 +4502,14 @@ impl RenderCommandEncoder {
          let Some(state) = &self.pipeline else {
              return Err(Error::Refused(Refusal::NoPipeline));
          };
@@ -268,7 +271,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          let compiled = &state.inner.compiled;
          let draws = &compiled.draws;
          if !self.facts.held {
-@@ -4612,7 +4641,7 @@ impl RenderCommandEncoder {
+@@ -4707,7 +4736,7 @@ impl RenderCommandEncoder {
              }
          }
          // The first input-attachment barrier belongs to the subpass, after the load.
@@ -277,7 +280,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          if self.in_place.reads() || (inputs && in_place_colors) {
              if self.core.tile_image_color_read {
                  // A coherent tile-image read is already ordered after earlier colour writes.
-@@ -5317,12 +5346,14 @@ impl RenderCommandEncoder {
+@@ -5423,12 +5452,14 @@ impl RenderCommandEncoder {
                  .texture(slot)
                  .is_some_and(|t| t.held_as_words())
          });
@@ -294,7 +297,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          let shapes = indirect.shapes(
              &self.core,
              (&**compiled, pipeline),
-@@ -5610,7 +5641,7 @@ impl RenderCommandEncoder {
+@@ -5721,7 +5752,7 @@ impl RenderCommandEncoder {
      /// (`crate::render_pass::own_input`), and as no other attachment. Such a slot's every texel
      /// read is a fetch at level 0 of its fragment's own pixel, which is that attachment's texel at
      /// the pixel (`docs/RESOURCE-ID.md`). `None` for any other.
@@ -303,7 +306,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          &self,
          draws: &Draws,
          (table, slot, access): (usize, u32, Access),
-@@ -5632,8 +5663,7 @@ impl RenderCommandEncoder {
+@@ -5743,8 +5774,7 @@ impl RenderCommandEncoder {
              .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))?;
          let a = &target.attachment;
          let d = texture.descriptor();
@@ -313,7 +316,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
              && !texture.texels()
              && texture.image() == a.image
              && texture.base() == [a.level, a.layer]
-@@ -5645,6 +5675,48 @@ impl RenderCommandEncoder {
+@@ -5756,6 +5786,48 @@ impl RenderCommandEncoder {
          same.then_some(color as u32)
      }
  
@@ -362,7 +365,25 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
      /// The part of a draw that each draw that reaches an attachment of its pass through a texture,
      /// a Managed buffer's device copy or a texture over one, or, with `overs`, binds a texture
      /// over a buffer in an image of its own, reaches memory outside its resources or reads while
-@@ -5978,9 +6050,17 @@ impl RenderCommandEncoder {
+@@ -6089,16 +6161,29 @@ impl RenderCommandEncoder {
+             })
+     }
+ 
++    /// Make a deferred pass before its begin or the first interruption needs its twin.
++    fn ensure_pass_objects(&mut self) -> Result<(), Error> {
++        if self.pass.objects.is_none() && !self.core.feedback_loop {
++            let building = (self.building.as_mut())
++                .expect("an encoder holds its command buffer's recording until it ends");
++            let objects = crate::render_pass::begun_for(building.device.core(), &self.pass, false)?;
++            building.keep_render_pass(objects.held());
++            self.pass.objects = Some(objects);
++        }
++        Ok(())
++    }
++
+     /// Begins the pass's rendering, with its load actions, where it has not begun: at the
+     /// encoder's first draw, the first command that records into it, at a visibility result
+     /// mode's end, whose query the rendering holds, before work recorded outside it that reads
      /// what its load clears ([`interrupt`](Self::interrupt)), and at the encoder's end where it
      /// owes one. Until then the encoder's work records ahead of it, and an encoder that owes none
      /// records none (`Metrics::renderings_not_begun`).
@@ -371,18 +392,12 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          if self.begun {
 -            return;
 +            return Ok(());
-+        }
-+        if self.pass.objects.is_none() && !self.core.feedback_loop {
-+            let building = (self.building.as_mut())
-+                .expect("an encoder holds its command buffer's recording until it ends");
-+            let objects =
-+                crate::render_pass::begun_for(building.device.core(), &self.pass, false)?;
-+            building.keep_render_pass(objects.held());
-+            self.pass.objects = Some(objects);
          }
++        self.ensure_pass_objects()?;
          self.begun = true;
          // SAFETY: the command buffer records outside any rendering, which the encoder's begin
-@@ -5992,6 +6072,7 @@ impl RenderCommandEncoder {
+         // left so, and keeps each attachment's texture until it retires; each attachment, and
+@@ -6109,6 +6194,7 @@ impl RenderCommandEncoder {
          if self.pass.loads_write() {
              self.written_again();
          }
@@ -390,7 +405,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
      }
  
      /// Whether `copies` and `backs`, before the rendering began, reach an image the rendering's
-@@ -6011,6 +6092,11 @@ impl RenderCommandEncoder {
+@@ -6128,6 +6214,11 @@ impl RenderCommandEncoder {
          images.any(|image| pass.clears(image) || resolves(image))
      }
  
@@ -402,7 +417,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) fn stores_deferred(&self) -> bool {
          matches!(self.deferred, Some(Deferred::MayDiscard))
-@@ -6061,6 +6147,69 @@ impl RenderCommandEncoder {
+@@ -6178,6 +6269,72 @@ impl RenderCommandEncoder {
          self.push_filled = false;
      }
  
@@ -428,6 +443,9 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
 +            self.can_upgrade_own_inputs = false;
 +            return Ok(());
 +        }
++        // The upgraded pass loads the single-subpass prefix. Make that twin before
++        // ending the current rendering, while failure can still leave it intact.
++        own.resume(&self.core)?;
 +        if self.drew {
 +            self.shadowed.iter_mut().for_each(Shadowed::barrier);
 +        }
@@ -458,7 +476,7 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
 +        unsafe { self.pass.begin(&core.device, self.command, true) };
 +        self.drew = false;
 +        self.owed = false;
-+        self.in_place_owed = false;
++        self.pixel_owed = false;
 +        self.wrote = false;
 +        self.in_place_first_pending = true;
 +        self.inputs_bound = false;
@@ -472,16 +490,21 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
      /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
      /// rendering again, loading what it stored; the rendering's draws since it began are
      /// unwritten again. Counted in
-@@ -6085,7 +6234,7 @@ impl RenderCommandEncoder {
-                     .expect("an encoder holds its command buffer's recording until it ends");
-                 return record(building, &self.core);
-             }
+@@ -6206,11 +6363,12 @@ impl RenderCommandEncoder {
+         }
+         // Without the loop, the begin again names the twin that loads every attachment, made
+         // before the rendering begins or ends here, so a failed make leaves the pass as it was.
++        self.ensure_pass_objects()?;
+         if let Some(objects) = &self.pass.objects {
+             objects.resume(&self.core)?;
+         }
+         if !self.begun {
 -            self.rendering();
 +            self.rendering()?;
          }
          self.execute_deferred(false);
          let building = (self.building.as_deref_mut())
-@@ -6139,7 +6288,11 @@ impl RenderCommandEncoder {
+@@ -6268,7 +6426,11 @@ impl RenderCommandEncoder {
          }
          let owes = self.pass.clears_any() || self.pass.resolving || self.results.open();
          if !self.begun && owes {
@@ -495,10 +518,10 @@ index 83dc4704187587bf57e8ba92935fa089887858f1..8c58d98289e0e6e13f206eb761e22100
          // The rendering's end resolves into the resolve textures.
          if self.pass.resolving {
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 573e0122fabe4c61151980342306e88a2934dd31..5c67f453601ce9266d88a91725b1141676ec99fe 100644
+index b413408fd48ee7c31fd9f033fcbb192eead77dc2..782f108f64fb09f4d713b1f787972d82c64d2b15 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -819,6 +819,28 @@ fn color(t: &Target) -> Laid {
+@@ -984,6 +984,24 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
      }
  }
  
@@ -509,11 +532,7 @@ index 573e0122fabe4c61151980342306e88a2934dd31..5c67f453601ce9266d88a91725b11416
 +/// two-subpass GMEM binning penalty whenever no draw uses framebuffer fetch or own-pixel
 +/// attachment reads. Passes with a visibility result buffer keep `own_inputs` upfront so an active
 +/// query never blocks an upgrade.
-+pub(crate) fn can_defer_own_inputs(
-+    core: &Core,
-+    pass: &Pass,
-+    desc: &RenderPassDescriptor,
-+) -> bool {
++pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDescriptor) -> bool {
 +    core.adreno_two_subpasses
 +        && !desc.prefer_own_inputs
 +        && own_inputs(pass)
@@ -527,7 +546,7 @@ index 573e0122fabe4c61151980342306e88a2934dd31..5c67f453601ce9266d88a91725b11416
  /// What a pass's begins name, on `core`'s device without the feedback loop.
  ///
  /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
-@@ -826,6 +848,23 @@ pub(crate) fn begun(
+@@ -991,6 +1009,23 @@ pub(crate) fn begun(
      core: &Arc<Core>,
      pass: &Pass,
      desc: &RenderPassDescriptor,
@@ -551,7 +570,7 @@ index 573e0122fabe4c61151980342306e88a2934dd31..5c67f453601ce9266d88a91725b11416
  ) -> Result<Begun, Error> {
      let passes = &core.render_passes;
      let mut laid: Vec<Laid> = Vec::new();
-@@ -925,7 +964,6 @@ pub(crate) fn begun(
+@@ -1071,7 +1106,6 @@ pub(crate) fn begun(
          )
      });
      // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
@@ -559,49 +578,58 @@ index 573e0122fabe4c61151980342306e88a2934dd31..5c67f453601ce9266d88a91725b11416
      let bound = colors.len().min(IN_PLACE_COLORS as usize);
      let input_refs = inputs.then(|| colors[..bound].to_vec());
      let mut kept = lock(&passes.kept);
-@@ -943,7 +981,7 @@ pub(crate) fn begun(
-         true => Arc::clone(&begin),
-         false => kept.pass(core, &resumed)?,
+@@ -1085,7 +1119,7 @@ pub(crate) fn begun(
      };
+     let begin = kept.pass(core, &shape)?;
+     let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
 -    let mask = discardable(pass, desc);
 +    let mask = desc.map_or(0, |d| discardable(pass, d));
      let discard = if mask != 0 {
          // This variant is optional. The regular pass is still valid if it cannot be made.
          kept.pass(core, &shape.discarding(mask))
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 4bd7f780993591b015eb0a4e996e7968fbd17111..693bc60fe5b2ba6ee8d980f22a464602d20edc09 100644
+index 3ea225f2fe41e95a344859ee658181adf9234ead..da993c27ccb8112797cc1e8858a68aa66697669f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -622,6 +622,7 @@ labels! {
+@@ -651,6 +651,7 @@ labels! {
      RenderAreaHintDepthStencil = "render_area_hint_depth_stencil",
      RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
      Layouts = "layouts",
 +    LazyOwnInputs = "lazy_own_inputs",
+     LineFirstDraw = "line_first_draw",
      LineWidth = "line_width",
      LinearPitch = "linear_pitch",
-     LinearPlaneBeside = "linear_plane_beside",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
+index 75030d00a1dc0f6512d9b51b904e56c3134868bf..5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
+@@ -97,8 +97,9 @@ mod on_device {
+     /// recorded outside it, so neither ends one. Then an encoder that loads it and whose first
+     /// draw reads it, adding blue everywhere: the move or the copy into the shadow goes before
+     /// the rendering, which ends none. Then an encoder whose first draw renders and whose second
+-    /// reads ends a rendering after its first draw (none in place): none before its first. Each
+-    /// pass's texels are compared, and each device prints its form.
++    /// reads ends a rendering after its first draw, unless it began with input attachments.
++    /// Deferring the two-subpass form until that read requires one restart too. No rendering
++    /// ends before the first draw. Each device prints its form.
+     #[test]
+     fn every_device_counts_the_renderings_an_encoder_ends_before_its_first_draw() {
+         let Some(library) = examples() else {
+@@ -180,7 +181,7 @@ mod on_device {
+             // A draw, then one that reads the target.
+             encode(LoadAction::Load, &[(&plain, 3), (&own, 0)]);
+             let after = counters.metrics();
+-            let ends = u64::from(!in_place);
++            let ends = u64::from(!in_place || device.core().adreno_two_subpasses);
+             assert_eq!(
+                 counts(&before, &cleared),
+                 [u64::from(looped); 2],
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index f931fc0b33447d48213ad0631177c8701ee06ea3..555c92d8f64e0b4e2b0799792cb7a799c96ff634 100644
+index eace9b6e2fabffc2f8e4728516adff8d3d65f5d7..9387e277ad3024caa38d7b4f55258fb8659e4af2 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-@@ -162,10 +162,13 @@ fn the_device_keeps_the_last_sixty_four() {
- mod on_device {
-     use crate::tests::command::on_device::{each_device, within};
-     use crate::tests::draw::on_device::{
--        descriptor, examples, pass, read, run, state, target, texels, vertices, Buffers, BLUE,
-+        descriptor, examples, library as ll_library, pass, read, run, state, target, texels,
-+        vertices, Buffers, BLUE,
-     };
-     use crate::tests::labels::Label;
--    use crate::{Error, PixelFormat, PrimitiveType, TextureUsage};
-+    use crate::texture::TextureObject;
-+    use crate::{ClearColor, Error, PixelFormat, PrimitiveType, TextureUsage};
-+    use metal2vulkan_devtools::engine_dir;
- 
-     /// A device with the attachment feedback loop renders through dynamic rendering alone, so it
-     /// holds no render pass object or framebuffer; one without it renders each pass through a
-@@ -241,4 +244,220 @@ mod on_device {
-             );
+@@ -592,4 +592,225 @@ mod on_device {
+             ));
          });
      }
 +
@@ -636,12 +664,8 @@ index f931fc0b33447d48213ad0631177c8701ee06ea3..555c92d8f64e0b4e2b0799792cb7a799
 +                .flat_map(|c| [*c; 3].concat())
 +                .collect();
 +            let colors = buffers.of(&device, &crate::tests::draw::on_device::floats(&colors));
-+            let color = crate::tests::draw::on_device::readable(
-+                &device,
-+                PixelFormat::RGBA8Unorm,
-+                1,
-+                4096,
-+            );
++            let color =
++                crate::tests::draw::on_device::readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
 +            let uses_own = !looped && color.takes_input();
 +            let queue = device.new_command_queue(4).expect("a queue");
 +            let counters = device.counters();
@@ -656,7 +680,10 @@ index f931fc0b33447d48213ad0631177c8701ee06ea3..555c92d8f64e0b4e2b0799792cb7a799
 +            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
 +            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
 +            if adreno {
-+                assert!(!enc.is_own_inputs(), "{name}: plain pass stays single-subpass");
++                assert!(
++                    !enc.is_own_inputs(),
++                    "{name}: plain pass stays single-subpass"
++                );
 +            }
 +            enc.end_encoding();
 +            run(name, &cb);
@@ -732,7 +759,11 @@ index f931fc0b33447d48213ad0631177c8701ee06ea3..555c92d8f64e0b4e2b0799792cb7a799
 +                    "{name}: draw-0 cleared feedback-loop fetch interrupts"
 +                );
 +            }
-+            assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: draw-0 fetch pixels");
++            assert_eq!(
++                read(&color, 4),
++                texels(|_, _| BLUE),
++                "{name}: draw-0 fetch pixels"
++            );
 +
 +            // Case 4: mixed pass with prefer_own_inputs = true opens directly in own_inputs with
 +            // zero mid-pass upgrade interrupts on devices using own-input render passes.
@@ -805,7 +836,9 @@ index f931fc0b33447d48213ad0631177c8701ee06ea3..555c92d8f64e0b4e2b0799792cb7a799
 +                !plain_state.uses_own_inputs(),
 +                "{name}: plain pipeline does not use own inputs"
 +            );
-+            if let Some(engine) = ll_library(&engine_dir().join("fragment_fetch.ll")) {
++            if let Some(engine) = crate::tests::draw::on_device::library(
++                &metal2vulkan_devtools::engine_dir().join("fragment_fetch.ll"),
++            ) {
 +                let mut fd = descriptor(&library, "colored_fragment", PixelFormat::RGBA16Float);
 +                fd.fragment = Some(metal2vulkan::pipeline::StageSource::Function(
 +                    crate::FunctionDescriptor::new(

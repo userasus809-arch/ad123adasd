@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 200 insertions(+), 26 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6d427043f 100644
+index e0541d5c45e835b92cbcf17394085fef9e59f2f7..19678a730487d98cc8816717c87224efe2fd47ee 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
 @@ -26,7 +26,19 @@
@@ -50,7 +50,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
  //! (`reims_vgpu::graphics::compile`), and, in the profiling trace
  //! ([`reims_vgpu_vulkan::core::trace`]), its hand-over, start and end as `cmphand`, `cmpstart`
  //! and `cmpend` events, each with the object's id.
-@@ -315,6 +327,11 @@ struct PoolState {
+@@ -347,6 +359,11 @@ struct PoolState {
      turns: VecDeque<u32>,
      /// The compiles each context has running, its pre-passes' not among them.
      running: HashMap<u32, usize>,
@@ -62,7 +62,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
      /// The pre-passes' makes running, and the most that run at once: one thread fewer than the
      /// pool's, one at the least.
      prepasses_running: usize,
-@@ -336,26 +353,35 @@ impl PoolState {
+@@ -368,26 +385,35 @@ impl PoolState {
          self.queues.values().map(ContextQueue::len).sum()
      }
  
@@ -113,7 +113,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
          let queue = self.queues.get_mut(&context)?;
          let queued = queue.of(kind).pop_front()?;
          let emptied = queue.is_empty();
-@@ -369,6 +395,7 @@ impl PoolState {
+@@ -401,6 +427,7 @@ impl PoolState {
              CompileKind::Prepass => self.prepasses_running += 1,
              _ => *self.running.entry(context).or_default() += 1,
          }
@@ -121,7 +121,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
          #[cfg(test)]
          self.taken.push(context);
          Some(queued)
-@@ -377,13 +404,19 @@ impl PoolState {
+@@ -409,13 +436,19 @@ impl PoolState {
      /// A compile of `kind` of `context` ended: the context goes to the back of the turns, behind
      /// those that waited while it ran.
      fn ended(&mut self, context: u32, kind: CompileKind) {
@@ -146,7 +146,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
          }
          if let Some(at) = self.turns.iter().position(|&c| c == context)
              && let Some(c) = self.turns.remove(at)
-@@ -464,6 +497,7 @@ impl CompilePool {
+@@ -533,6 +566,7 @@ impl CompilePool {
          }
          let mut state = shared.state.lock();
          state.prepasses_most = started.saturating_sub(1).max(1);
@@ -154,7 +154,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
          if started == 0 {
              log::warn!(
                  target: "reims_vgpu::graphics",
-@@ -712,6 +746,21 @@ impl Gate {
+@@ -846,6 +880,21 @@ impl Gate {
      }
  }
  
@@ -176,7 +176,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
  /// A pipeline create's ticket ([`Pending::begin`]): its pipeline's id, and a number no other
  /// create of the device's life takes, across destroys, closes, contexts given their number again
  /// and resets. Its compile's [`Pending::live`] and [`Pending::finish`] name it.
-@@ -1162,10 +1211,10 @@ mod tests {
+@@ -1296,10 +1345,10 @@ mod tests {
          assert!(!stderr.contains("the second compile ran"), "{stderr}");
      }
  
@@ -191,7 +191,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
      /// pool took the compiles: a thread put off between its take and its compile's start lets a
      /// compile taken after its own start first. The order alone is checked, not when the create
      /// finished: one compile time after the release on an idle host, it took more than three
-@@ -1206,7 +1255,7 @@ mod tests {
+@@ -1340,7 +1389,7 @@ mod tests {
          let taken = pool.taken();
          let at = taken.iter().position(|&context| context == 2);
          assert!(
@@ -200,7 +200,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
              "context 2's create was taken late: {taken:?}, started in {:?}",
              starts.lock().clone()
          );
-@@ -1356,6 +1405,131 @@ mod tests {
+@@ -1490,6 +1539,131 @@ mod tests {
          );
      }
  
@@ -263,7 +263,7 @@ index 026af6f8799446f946464dbe5bd37122d7ffc29e..110e305b7e46dadac5ec3dbcb4ec45a6
 +            let starts = Starts::default();
 +            let gate = Arc::new(Gate::default());
 +            gate.set(false);
-+        let _open = OpensOnDrop(Arc::clone(&gate));
++            let _open = OpensOnDrop(Arc::clone(&gate));
 +            for _ in 0..3 {
 +                endless(&pool, &gate, held, 1);
 +            }

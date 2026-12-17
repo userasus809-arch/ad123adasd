@@ -17,10 +17,10 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  1 file changed, 23 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae630213a17fcfd 100644
+index 2e060cc5f1a52bd4f94de51076bdc6cddec2df5a..3f454b246b4e2373757aa92a254ca7c789d4ef6b 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -2000,6 +2000,19 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2032,6 +2032,19 @@ impl<P: Platform> GraphicsDecoder<P> {
          }
      }
  
@@ -40,7 +40,7 @@ index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae63021
      /// Holds the command buffer `m`, whose stream is `take`, at its begin until the decodes it
      /// comes after whose pictures land by the host's own work have their pictures' planes said
      /// written: the buffers of other queues its `SURFACE_ORDER` names, and the decodes completed
-@@ -2202,9 +2215,16 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2243,9 +2256,16 @@ impl<P: Platform> GraphicsDecoder<P> {
                  .flatten();
              self.ranges.set(Some(asked));
          }
@@ -58,7 +58,7 @@ index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae63021
          // The queue the buffer runs on; a missing or wrong-kind queue is a
          // message-level bad reference (the op stream has not started).
          let Some(ObjHandle::CommandQueue(queue)) = self.named(m.queue_obj_id) else {
-@@ -2274,7 +2294,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2315,7 +2335,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          // buffer of another queue does not ([`Begun::submitted_at_take`]). Only a buffer that
          // follows a deferred copy of a cache waits for buffers begun before it, which may wait
          // for the guest; the caches answer no such buffer here.
@@ -67,7 +67,7 @@ index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae63021
          let mut answer = || {
              self.issue_ticket();
              if let Some(submitted) = &submitted {
-@@ -2341,7 +2361,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2382,7 +2402,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          *self.order_waits.borrow_mut() = order_waits;
          // Those GPU waits hold back none of its records, nor its queue ([`Line`]), and nor do the
          // fills of caches made at its begin: only an event's wait, or a deferred copy's, does.

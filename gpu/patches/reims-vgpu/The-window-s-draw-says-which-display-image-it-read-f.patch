@@ -17,15 +17,15 @@ Upstream-Status: Pending
 Signed-off-by: 刘企翔 <iwyxdxl@gmail.com>
 ---
  crates/reims-vgpu-graphics/src/device.rs    | 18 +++++
- crates/reims-vgpu/src/graphics.rs           | 48 ++++++++++--
- crates/reims-vgpu/src/graphics/rt_window.rs | 82 +++++++++++++++++++++
- 3 files changed, 142 insertions(+), 6 deletions(-)
+ crates/reims-vgpu/src/graphics.rs           | 41 +++++++++-
+ crates/reims-vgpu/src/graphics/rt_window.rs | 83 +++++++++++++++++++++
+ 3 files changed, 138 insertions(+), 4 deletions(-)
 
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
-index 7f1397d42cd376dcf5a3d50d751f3431db6b1f80..281774ea9d94f782ac9b7e2fc4ee6fdf0673c678 100644
+index bf5a719823719163e86ae17cf6aec37bee1b985f..52daf6c13178851f968fb30e6c65709813558eb9 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs
 +++ b/crates/reims-vgpu-graphics/src/device.rs
-@@ -2854,6 +2854,24 @@ impl<'a> QueueClaim<'a> {
+@@ -3193,6 +3193,24 @@ impl<'a> QueueClaim<'a> {
  }
  
  impl CompleteAnswer {
@@ -51,19 +51,10 @@ index 7f1397d42cd376dcf5a3d50d751f3431db6b1f80..281774ea9d94f782ac9b7e2fc4ee6fdf
      /// on whichever thread gives it: the platform's that run a command buffer's handlers, where a
      /// drain's or a display hold's answer is given as the buffer completes, hold up every queue's
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e7a4a206b 100644
+index 08f7cf930e0414b859fee206bf2539a5d109c2e7..859523d9e58e1f897a719bb49e37acdaa15a9671 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -126,7 +126,7 @@ use reims_vgpu_video::paravirt;
- use reims_vgpu_vulkan::core::host::HostQueue;
- use reims_vgpu_vulkan::core::memory::map::MemoryMap as CoreMemoryMap;
- use reims_vgpu_vulkan::core::num::ToU64;
--use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
-+use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
- use reims_vgpu_vulkan::core::platform::device::{GpuDevice, SettleBounds};
- use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, Deadline};
- use reims_vgpu_vulkan::core::platform::resource::Texture;
-@@ -2542,7 +2542,7 @@ pub(crate) struct DisplayHold {
+@@ -2748,7 +2748,7 @@ pub(crate) struct DisplayHold {
      /// The block the texture lies in, its offset and size; `None` for one in none.
      span: Option<(u64, u64)>,
      /// Given when the hold goes.
@@ -72,8 +63,8 @@ index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e
      /// Whether every write of the bytes the texture reads is the platform's work, queued behind
      /// a window draw of it scheduled before ([`SurfacePresent`]'s `queued`): a draw of it
      /// then holds the presents' answers until it is scheduled, not until it has finished
-@@ -2550,6 +2550,23 @@ pub(crate) struct DisplayHold {
-     queued: bool,
+@@ -2759,6 +2759,23 @@ pub(crate) struct DisplayHold {
+     stamps: summary::DrawStamps,
  }
  
 +#[derive(Default)]
@@ -96,7 +87,7 @@ index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e
  impl Drop for DisplayHold {
      fn drop(&mut self) {
          if let Some((at, size)) = self.span {
-@@ -2558,7 +2575,7 @@ impl Drop for DisplayHold {
+@@ -2767,7 +2784,7 @@ impl Drop for DisplayHold {
                  trail::Held::at(None, Some(at)),
              );
          }
@@ -105,7 +96,7 @@ index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e
              answer();
          }
      }
-@@ -2787,12 +2804,18 @@ impl<P: Platform> Presented<P> {
+@@ -2997,13 +3014,19 @@ impl<P: Platform> Presented<P> {
          }
          let join = Arc::new(DisplayHold {
              span: None,
@@ -115,6 +106,7 @@ index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e
 +                ..Default::default()
 +            }),
              queued: false,
+             stamps: summary::DrawStamps::default(),
          });
          for hold in held {
              let join = Arc::clone(&join);
@@ -126,25 +118,20 @@ index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e
          }
          drop(live);
          Box::new(move || drop(join))
-@@ -3084,7 +3107,16 @@ impl<P: Platform> DrawnPresents<P> {
-         if answers.is_none() && hold.is_none() {
-             return;
-         }
--        let finished = Box::new(move |_| drop((answers, hold)));
-+        let finished = Box::new(move |_info: CompletedInfo| {
+@@ -3329,6 +3352,12 @@ impl<P: Platform> DrawnPresents<P> {
+             {
+                 hold.stamps.drawn(clock.answers.now());
+             }
 +            #[cfg(target_os = "android")]
-+            if _info.status
-+                == reims_vgpu_vulkan::core::platform::types::CommandBufferStatus::COMPLETED
++            if info.status == CommandBufferStatus::COMPLETED
 +                && let Some(source) = &hold
 +            {
 +                source.notify_copied();
 +            }
-+            drop((answers, hold));
-+        });
+             drop((answers, hold));
+         });
          no_catch(command_buffer.add_completed_handler(OnFault::Die, finished));
-     }
- }
-@@ -5655,6 +5687,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5968,6 +5997,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  // Its block is held from here, before the texture's destroy and the block's
                  // release can come: the present shows it later.
                  let shown = presented.hold(texture, view, span, queued);
@@ -156,11 +143,11 @@ index e46c9a0882257cf91aff07fb7ec36f4e746bd12a..2579337dac3af427f1c5a9b40603b40e
                  self.presents.present(
                      display,
 diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
-index 1e1a0e2b1ff0b0667c7b498858b1ab2503d7097c..02d837747861ca57370eabf52966a01f5794b352 100644
+index a273f5875ccaf2374fa0e18a04b743a3f36c42a1..475cda9ab9a57cffe7c6e16083c440be6d7c7f20 100644
 --- a/crates/reims-vgpu/src/graphics/rt_window.rs
 +++ b/crates/reims-vgpu/src/graphics/rt_window.rs
-@@ -172,6 +172,26 @@ struct RtPresenter {
-     swapchain: RtSwapchain,
+@@ -191,6 +191,26 @@ struct RtPresenter {
+     presented_size: Option<(u64, u64)>,
  }
  
 +#[cfg(target_os = "android")]
@@ -184,9 +171,9 @@ index 1e1a0e2b1ff0b0667c7b498858b1ab2503d7097c..02d837747861ca57370eabf52966a01f
 +}
 +
  impl Presenter for RtPresenter {
-     /// The next image, the display drawn into it, with `cursor` drawn over it where the window
-     /// draws the guest's cursor (`sink`'s module doc, "The guest's cursor") and `overlay` over all
-@@ -206,6 +226,8 @@ impl Presenter for RtPresenter {
+     /// The window's direct route's look, where the window has one and it waits on a release
+     /// (`super::direct`): nothing otherwise, with no runtime entry, as on every host without a
+@@ -255,6 +275,8 @@ impl Presenter for RtPresenter {
                  if !swapchain.encode_ready(frame, &command_buffer) {
                      return None;
                  }
@@ -195,7 +182,7 @@ index 1e1a0e2b1ff0b0667c7b498858b1ab2503d7097c..02d837747861ca57370eabf52966a01f
                  presents.after(&command_buffer);
                  if window_times::on() {
                      // Its GPU time, for the host's summary (the module doc).
-@@ -251,6 +273,66 @@ mod tests {
+@@ -311,6 +333,67 @@ mod tests {
          }
      }
  
@@ -216,6 +203,7 @@ index 1e1a0e2b1ff0b0667c7b498858b1ab2503d7097c..02d837747861ca57370eabf52966a01f
 +            let hold = Arc::new(DisplayHold {
 +                span: None,
 +                queued,
++                stamps: Default::default(),
 +                answers: parking_lot::Mutex::new(DisplayHoldAnswers {
 +                    copied: Some(Box::new(move || {
 +                        observed.fetch_add(1, Ordering::SeqCst);

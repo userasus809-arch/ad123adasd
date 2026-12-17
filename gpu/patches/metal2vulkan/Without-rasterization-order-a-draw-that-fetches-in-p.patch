@@ -19,16 +19,16 @@ Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/render.rs     |   9 +
  .../src/render_encoder.rs                     |  82 +++++++
- .../metal2vulkan-runtime/src/tests/fetch.rs   | 226 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 228 +++++++++++++++++-
  .../src/tests/indirect.rs                     |   2 +
  .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
- 5 files changed, 312 insertions(+), 9 deletions(-)
+ 5 files changed, 313 insertions(+), 10 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 7e62f3f6aa063c000afd196c80973165b00a3f4c..5a1d9bd94218fbb3d4d1da5729a9668cb3948605 100644
+index e36a580609b624c9f3daa31e39f3df75e8fd6759..32ffd820e7f91a7f0b3a429c725a768be610005d 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -440,6 +440,10 @@ pub(crate) struct Draws {
+@@ -471,6 +471,10 @@ pub(crate) struct Draws {
      /// (`GraphicsState::writes_viewport_index`): its primitives reach every viewport the encoder
      /// set, where any other function's reach viewport 0.
      pub(crate) selects_viewport: bool,
@@ -39,7 +39,7 @@ index 7e62f3f6aa063c000afd196c80973165b00a3f4c..5a1d9bd94218fbb3d4d1da5729a9668c
      /// The push offset of the bit the fragment function keeps its fragments for
      /// (`PushField::StencilBit`), where its stencil output is drawn by bits
      /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
-@@ -1816,6 +1820,11 @@ fn draws(
+@@ -1974,6 +1978,11 @@ fn draws(
                  t.control_point_index_type
              }),
          selects_viewport: pipeline.graphics.writes_viewport_index,
@@ -52,11 +52,11 @@ index 7e62f3f6aa063c000afd196c80973165b00a3f4c..5a1d9bd94218fbb3d4d1da5729a9668c
      };
      Ok((draws, (numbered, constexprs)))
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7528021448b9dd0e8c23be52144973d9eda84bfb..83715839e78813ee7e79602d4641cbd90869ebc9 100644
+index 19aa0ef3df9e5bdf1e4fdb79b9f90bee6ed70fe4..18993f17f3829d97b267b625f38f9c5c687e15a8 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3091,6 +3091,17 @@ impl RenderCommandEncoder {
-         building.count(Metric::AttachmentInPlaceReads);
+@@ -3187,6 +3187,17 @@ impl RenderCommandEncoder {
+         Ok(())
      }
  
 +    /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
@@ -73,7 +73,7 @@ index 7528021448b9dd0e8c23be52144973d9eda84bfb..83715839e78813ee7e79602d4641cbd9
      /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
      /// Managed buffer (`crate::over`) or a move of a heap texture an alias left stale
      /// (`crate::alias`), which may reach an image a draw reads through its shadow: every shadow
-@@ -4146,6 +4157,77 @@ impl RenderCommandEncoder {
+@@ -4247,6 +4258,77 @@ impl RenderCommandEncoder {
                  Some((buffer, reached, place, vk::IndexType::from_raw(ty.as_raw())))
              }
          };
@@ -152,33 +152,39 @@ index 7528021448b9dd0e8c23be52144973d9eda84bfb..83715839e78813ee7e79602d4641cbd9
          // A function of the draw's that uses a texture slot holding a texture of `Memoryless`
          // storage: plain Metal fails the command buffer, and the draw records nothing.
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9b76cadfb 100644
+index 658308e378ec93788eeffbca436e6ad826d9f8db..980db289f1ab44e120d266330d39dc5803637847 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -17,13 +17,13 @@ mod on_device {
+@@ -14,18 +14,18 @@ pub(crate) mod on_device {
+     use crate::tests::blit::on_device::settled;
+     use crate::tests::command::on_device::{each_device, each_device_with};
+     use crate::tests::draw::on_device::{
+-        descriptor, examples, floats, library, read, readable, run, state, Buffers, SIDE,
++        Buffers, SIDE, descriptor, examples, floats, library, read, readable, run, state,
+     };
      use crate::tests::labels::Label;
      use crate::texture::TextureObject;
      use crate::{
--        BufferLayout, ClearColor, CommandQueue, Device, DrawKind, Error, ExportHandle,
--        FunctionDescriptor, Gap, IndexClass, Library, LoadAction, MemoryClass, PixelFormat,
--        PlaneSpec, PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor,
--        StageSource, SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace,
--        TextureType, TextureUsage,
+-        BufferLayout, ClearColor, CommandQueue, Device, DeviceOptions, DrawKind, Error,
+-        ExportHandle, FunctionDescriptor, Gap, IndexClass, Instance, Library, LoadAction,
+-        MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Region, RenderPassDescriptor,
+-        RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec, Texture,
+-        TextureDescriptor, TexturePlace, TextureType, TextureUsage,
 +        Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
-+        DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexClass, Library, LoadAction,
-+        MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Region, RenderPassDescriptor,
-+        RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec, Texture,
-+        TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
++        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexClass,
++        Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Region,
++        RenderPassDescriptor, RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec,
++        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
      };
 -    use metal2vulkan_devtools::engine_dir;
-+    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
++    use metal2vulkan_devtools::{AssembleError, engine_dir, llvm_assemble_text};
  
      /// The draw counts of the passes, each over a target of its own.
      const DRAWS: [u32; 2] = [1, 4];
-@@ -131,11 +131,29 @@ mod on_device {
-         (color, [slice, layers]): (&Texture, [u32; 2]),
+@@ -136,11 +136,29 @@ pub(crate) mod on_device {
          clear: ClearColor,
          draws: u32,
+         instances: u32,
 +    ) -> (Result<(), Error>, Counted) {
 +        pass_with_triangles(
 +            (name, device, queue),
@@ -186,7 +192,7 @@ index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9
 +            (color, [slice, layers]),
 +            clear,
 +            draws,
-+            (1, None),
++            (1, instances, None),
 +        )
 +    }
 +
@@ -196,7 +202,7 @@ index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9
 +        (color, [slice, layers]): (&Texture, [u32; 2]),
 +        clear: ClearColor,
 +        draws: u32,
-+        (triangles, visibility): (u32, Option<&Buffer>),
++        (triangles, instances, visibility): (u32, u32, Option<&Buffer>),
      ) -> (Result<(), Error>, Counted) {
          let mut buffers = Buffers::new(device);
          let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
@@ -207,7 +213,7 @@ index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9
          let upload = queue.command_buffer().expect("a command buffer");
          (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
          run(name, &upload);
-@@ -149,6 +167,7 @@ mod on_device {
+@@ -154,6 +172,7 @@ pub(crate) mod on_device {
          c.load_action = LoadAction::Clear;
          c.clear_color = clear;
          d.render_target_array_length = layers;
@@ -215,7 +221,7 @@ index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9
          let command_buffer = queue.command_buffer().expect("a command buffer");
          let mut encoder = (command_buffer.render_command_encoder(&d))
              .unwrap_or_else(|error| panic!("{name}: {error}"));
-@@ -156,9 +175,12 @@ mod on_device {
+@@ -161,9 +180,12 @@ pub(crate) mod on_device {
          set(encoder.set_vertex_buffer(Some(&positions), 0, 0));
          set(encoder.set_vertex_buffer(Some(&colors), 0, 1));
          set(encoder.set_render_pipeline_state(state));
@@ -224,12 +230,12 @@ index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9
 +        }
          let mut drew = Ok(());
          for _ in 0..draws {
--            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
-+            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3 * triangles, 1, 0);
+-            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, instances, 0);
++            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3 * triangles, instances, 0);
              if drew.is_err() {
                  break;
              }
-@@ -278,6 +300,192 @@ mod on_device {
+@@ -294,6 +316,192 @@ pub(crate) mod on_device {
          }
      }
  
@@ -267,7 +273,7 @@ index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9
 +                (&color, [0, 0]),
 +                clear,
 +                1,
-+                (2, None),
++                (2, 1, None),
 +            );
 +            drew.expect("one draw with two fully overlapping triangles");
 +            assert_eq!(
@@ -293,7 +299,7 @@ index 9bc512dff493678b26acaa44633a1199f7121b99..b439efd0aed25c478c39d5e020dcced9
 +                (&color, [0, 0]),
 +                clear,
 +                1,
-+                (2, Some(&visibility)),
++                (2, 1, Some(&visibility)),
 +            );
 +            drew.expect("the first draw of a visibility segment");
 +            assert_eq!(
@@ -436,13 +442,13 @@ index c3063723f60a5bf4141025cebe58f2b47ed2fe26..0dfd68adbda7bf6d853ffa6b20cc45a0
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 937f926faaedca8f52de59404b9be29f5c4b02dd..89c43b722387feb3bf5ef2355962358fd553095b 100644
+index f2249f56519b9b3045c01e2a7853214f887ab021..a2590898c92fda2418da1605a4feccb8e21ede7c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -472,6 +472,8 @@ labels! {
-     Fetch = "fetch",
-     FetchA8 = "fetch_a8",
+@@ -491,6 +491,8 @@ labels! {
      FetchArray = "fetch_array",
+     FetchModifierPlane = "fetch_modifier_plane",
+     FetchOrdered = "fetch_ordered",
 +    FetchOverlapping = "overlapping_fetch",
 +    FetchMixed = "mixed_fetch",
      FetchOver = "fetch_over",

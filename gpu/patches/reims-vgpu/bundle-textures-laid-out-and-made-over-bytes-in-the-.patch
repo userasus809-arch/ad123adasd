@@ -27,7 +27,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  5 files changed, 303 insertions(+), 5 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxMetalDevice+Resources.mm b/guest/bundle/src/RgfxMetalDevice+Resources.mm
-index 943fc9c8253171c039a06946db1c59fc59b59658..8f8b89f5f38a5646f1224657f7e18780d2627bbd 100644
+index 5d1818f90e67a543f095a84fa2dde893cdaec900..5cd6d9a7406c8b3b40db92119098fe5ba540308a 100644
 --- a/guest/bundle/src/RgfxMetalDevice+Resources.mm
 +++ b/guest/bundle/src/RgfxMetalDevice+Resources.mm
 @@ -25,6 +25,7 @@
@@ -77,7 +77,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8f8b89f5f38a5646f1224657f7e18780
  @implementation RgfxMetalDevice (Resources)
  
  // --- buffers -----------------------------------------------------------------
-@@ -394,6 +427,61 @@ @implementation RgfxMetalDevice (Resources)
+@@ -400,6 +433,61 @@ @implementation RgfxMetalDevice (Resources)
  	                                bytesPerRow:bytesPerRow];
  }
  
@@ -140,10 +140,10 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8f8b89f5f38a5646f1224657f7e18780
  
  // An equal descriptor's sampler where the device holds it, as Metal's (RgfxStateCache.h); none
 diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
-index 86104d708c32ff7cd4a8d49b9eeba8928e90df45..fa4b61b0c7ebebfb74d5d92cbc58808da060e23e 100644
+index 7340576b85d692d3104c4beb13c80fd4447c8e3c..0f51b8345318889d420357af3e93a31ef2896bd6 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2743,13 +2743,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
+@@ -2811,13 +2811,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
  	return nil;
  }
  
@@ -162,10 +162,10 @@ index 86104d708c32ff7cd4a8d49b9eeba8928e90df45..fa4b61b0c7ebebfb74d5d92cbc58808d
  
  // Shader profiling's sample buffers: none.
 diff --git a/guest/bundle/src/RgfxTexture.h b/guest/bundle/src/RgfxTexture.h
-index d739fc647a7f127c6aa381c511c06778002f7d1a..44eb95b8c3f0468bdd912d8373b6ce523cc73473 100644
+index c4514d774855fd9531863e736bbb1fcaa9fb6424..df349ebfa3d5b291b013535bb23009f3a7ee54fe 100644
 --- a/guest/bundle/src/RgfxTexture.h
 +++ b/guest/bundle/src/RgfxTexture.h
-@@ -240,6 +240,20 @@ bool rgfxAnswersGpuCoreCount(id<MTLDevice> _Nullable device);
+@@ -275,6 +275,20 @@ bool rgfxAnswersGpuCoreCount(id<MTLDevice> _Nullable device);
  /// the storage (rgfxEndAtInvalidTextureDescriptor). It returns for any other texture.
  void rgfxEndAtLinearDepthStencil(MTLTextureDescriptor *descriptor, id<MTLDevice> _Nullable device);
  
@@ -187,7 +187,7 @@ index d739fc647a7f127c6aa381c511c06778002f7d1a..44eb95b8c3f0468bdd912d8373b6ce52
  /// (rgfxAppleGPU) PVRTC, EAC, ETC2 and ASTC too.
  bool rgfxBlockCompressedFormat(uint64_t format, id<MTLDevice> _Nullable device);
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index d4c76ff27724ce3abac0deaab47fa6c66f95a766..702d2a170f4377ad39a44da3df568a8bba062cfe 100644
+index e9b4fa4c61efb5e93c80510959dc0abcf1cc82c7..249441dfb84782d5b127b038d8688966b9ca82bc 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
 @@ -262,6 +262,201 @@ void rgfxNoteCopyRefused(std::atomic<bool> &logged, NSString *what, RgfxTexture
@@ -393,7 +393,7 @@ index d4c76ff27724ce3abac0deaab47fa6c66f95a766..702d2a170f4377ad39a44da3df568a8b
  // lock of the bundle's own, never the device object's: an app may hold @synchronized(device)
  // while it waits for a CPU copy another thread makes (AN APP'S LOCKS, tests/queue_tests.mm). A
 diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
-index d7198422e99cd769b25ab65323f0fc04622aec60..26015f6de14b14cc2f4b20a3acc24b1e06625e80 100644
+index 032a9827c511fc63356bac042772133e3591fc78..2b431c5012ca7ca1cfff19b9a4e00c0184156536 100644
 --- a/guest/bundle/tests/protocol_members.txt
 +++ b/guest/bundle/tests/protocol_members.txt
 @@ -728,9 +728,9 @@ newSharedTextureWithHandle:withResourceIndex: unsupported shared textures at a r

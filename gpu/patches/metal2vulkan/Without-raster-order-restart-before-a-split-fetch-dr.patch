@@ -28,16 +28,18 @@ stay. This port onto metal2vulkan 88dec0fc4 is not yet measured on its own.
 Upstream-Status: Pending
 Signed-off-by: Its-Nevmo <48303251+Its-Nevmo@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/counters.rs   | 11 ++++++
  .../src/render_encoder.rs                     | 39 +++++++++++++++++--
- 2 files changed, 46 insertions(+), 4 deletions(-)
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 34 ++++++++++++++++
+ 3 files changed, 80 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index 9daa464b14d18117f940ad970d63541d32e76539..edd683be72390c5f01cdd9f9617e25b23c141ba3 100644
+index c39d8d90701c3b2085ad117262ad7b8402f75d19..705b21d7afca783495083a96a1adca466523f4ad 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
-@@ -400,6 +400,8 @@ pub(crate) enum Metric {
+@@ -438,6 +438,8 @@ pub(crate) enum Metric {
      SampleInterpolatingStates,
      /// [`Metrics::rendering_interrupts`].
      RenderingInterrupts,
@@ -46,7 +48,7 @@ index 9daa464b14d18117f940ad970d63541d32e76539..edd683be72390c5f01cdd9f9617e25b2
      /// [`Metrics::mesh_threadgroups_past_device`].
      MeshThreadgroupsPastDevice,
      /// [`Metrics::mesh_draws_launched`].
-@@ -533,6 +535,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
+@@ -593,6 +595,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
      Metric::SampleCopies,
      Metric::SampleInterpolatingStates,
      Metric::RenderingInterrupts,
@@ -54,7 +56,7 @@ index 9daa464b14d18117f940ad970d63541d32e76539..edd683be72390c5f01cdd9f9617e25b2
      Metric::MeshThreadgroupsPastDevice,
      Metric::MeshDrawsLaunched,
      Metric::MeshObjectGridsWhole,
-@@ -1132,6 +1135,7 @@ struct Atomics {
+@@ -1306,6 +1309,7 @@ struct Atomics {
      sample_copies: AtomicU64,
      sample_interpolating_states: AtomicU64,
      rendering_interrupts: AtomicU64,
@@ -62,7 +64,7 @@ index 9daa464b14d18117f940ad970d63541d32e76539..edd683be72390c5f01cdd9f9617e25b2
      mesh_threadgroups_past_device: AtomicU64,
      mesh_draws_launched: AtomicU64,
      mesh_object_grids_whole: AtomicU64,
-@@ -1408,6 +1412,7 @@ impl Counters {
+@@ -1602,6 +1606,7 @@ impl Counters {
              Metric::SampleCopies => &a.sample_copies,
              Metric::SampleInterpolatingStates => &a.sample_interpolating_states,
              Metric::RenderingInterrupts => &a.rendering_interrupts,
@@ -70,7 +72,7 @@ index 9daa464b14d18117f940ad970d63541d32e76539..edd683be72390c5f01cdd9f9617e25b2
              Metric::MeshThreadgroupsPastDevice => &a.mesh_threadgroups_past_device,
              Metric::MeshDrawsLaunched => &a.mesh_draws_launched,
              Metric::MeshObjectGridsWhole => &a.mesh_object_grids_whole,
-@@ -2766,6 +2771,7 @@ impl Counters {
+@@ -3092,6 +3097,7 @@ impl Counters {
              sample_copies: a.sample_copies.load(Relaxed),
              sample_interpolating_states: a.sample_interpolating_states.load(Relaxed),
              rendering_interrupts: a.rendering_interrupts.load(Relaxed),
@@ -78,7 +80,7 @@ index 9daa464b14d18117f940ad970d63541d32e76539..edd683be72390c5f01cdd9f9617e25b2
              mesh_threadgroups_past_device: a.mesh_threadgroups_past_device.load(Relaxed),
              mesh_draws_launched: a.mesh_draws_launched.load(Relaxed),
              mesh_object_grids_whole: a.mesh_object_grids_whole.load(Relaxed),
-@@ -4380,6 +4386,11 @@ pub struct Metrics {
+@@ -4923,6 +4929,11 @@ pub struct Metrics {
      /// moves of attachments to the feedback layout or of heap textures, and an execution's count
      /// kernel. No Metal counterpart: a Metal render encoder is one pass.
      pub rendering_interrupts: u64,
@@ -91,10 +93,10 @@ index 9daa464b14d18117f940ad970d63541d32e76539..edd683be72390c5f01cdd9f9617e25b2
      /// stage and past the state's on this device, which the stage's Vulkan limits hold
      /// ([`Limit::MeshThreadgroupThreads`](crate::Limit::MeshThreadgroupThreads)): draws the guest
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c4579d916abf 100644
+index 5c78477486552c8121b346cf35436421dc530972..9ac89b0c2aba84e462a3900b3a0255009befafcd 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1064,6 +1064,14 @@ pub struct RenderCommandEncoder {
+@@ -1082,6 +1082,14 @@ pub struct RenderCommandEncoder {
      /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
      /// after an ordinary draw or mid-pass restart.
      in_place_first_pending: bool,
@@ -109,16 +111,16 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
      /// The pass's set 3, the input attachments, written at its first draw that reads in place.
      inputs: Option<vk::DescriptorSet>,
      /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
-@@ -1185,6 +1193,8 @@ impl CommandBuffer {
+@@ -1203,6 +1211,8 @@ impl CommandBuffer {
                      in_place: InPlace::default(),
-                     in_place_owed: false,
+                     pixel_owed: false,
                      in_place_first_pending: true,
 +                    fetch_split_tail: false,
 +                    drew_here: false,
                      inputs: None,
                      inputs_bound: false,
                      facts: Facts::default(),
-@@ -3204,12 +3214,27 @@ impl RenderCommandEncoder {
+@@ -3291,12 +3301,27 @@ impl RenderCommandEncoder {
  
      /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
      /// mark pending writes stale in case a fetched attachment uses a shadow.
@@ -138,7 +140,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
              self.shadowed.iter_mut().for_each(Shadowed::barrier);
          }
 +        if tail && self.drew_here {
-+            self.in_place_owed = true;
++            self.pixel_owed = true;
 +            if let Some(building) = self.building.as_mut() {
 +                building.count(Metric::FetchRestartsSkipped);
 +            }
@@ -147,7 +149,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
          self.ordered()
      }
  
-@@ -4158,6 +4183,9 @@ impl RenderCommandEncoder {
+@@ -4250,6 +4275,9 @@ impl RenderCommandEncoder {
          call: Call<'_>,
          instances: Option<[u32; 2]>,
      ) -> Result<(), Error> {
@@ -157,7 +159,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
          let Some(state) = &self.pipeline else {
              return Err(Error::Refused(Refusal::NoPipeline));
          };
-@@ -4304,7 +4332,7 @@ impl RenderCommandEncoder {
+@@ -4396,7 +4424,7 @@ impl RenderCommandEncoder {
                      && vertex_count.is_multiple_of(3)
                      && vertex_start.checked_add(vertex_count).is_some() =>
                  {
@@ -166,7 +168,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
                      for offset in (0..vertex_count).step_by(3) {
                          self.draw(
                              (topology, restart),
-@@ -4315,6 +4343,7 @@ impl RenderCommandEncoder {
+@@ -4407,6 +4435,7 @@ impl RenderCommandEncoder {
                              instances,
                          )?;
                      }
@@ -174,7 +176,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
                      return Ok(());
                  }
                  Call::Indexed {
-@@ -4326,7 +4355,7 @@ impl RenderCommandEncoder {
+@@ -4418,7 +4447,7 @@ impl RenderCommandEncoder {
                          IndexType::UInt16 => 2,
                          IndexType::UInt32 => 4,
                      };
@@ -183,7 +185,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
                      for offset in (0..index_count).step_by(3) {
                          let indices = IndexBuffer {
                              offset: indices.offset + u64::from(offset) * size,
-@@ -4342,6 +4371,7 @@ impl RenderCommandEncoder {
+@@ -4434,6 +4463,7 @@ impl RenderCommandEncoder {
                              instances,
                          )?;
                      }
@@ -191,7 +193,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
                      return Ok(());
                  }
                  _ => {}
-@@ -4731,7 +4761,7 @@ impl RenderCommandEncoder {
+@@ -4837,7 +4867,7 @@ impl RenderCommandEncoder {
              self.push_filled = false;
          }
          self.wrote |= writes_memory;
@@ -200,7 +202,7 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
          let (bind, first) =
              building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
          // Set 2 before the first draw of the command buffer whose pipeline reads it.
-@@ -6270,6 +6300,7 @@ impl RenderCommandEncoder {
+@@ -6408,6 +6438,7 @@ impl RenderCommandEncoder {
          unsafe { self.pass.begin(&core.device, self.command, true) };
          self.wrote = false;
          self.in_place_first_pending = true;
@@ -208,3 +210,48 @@ index 8c58d98289e0e6e13f206eb761e22100c6f529a6..bc343ede4c00c6f2782ca76a3420c457
          recorded
      }
  
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 9bd4abf58e47706d3ad9f34e1a7775a58ddc0d53..49988aaeba63a5de43fcffe90e05781414f50603 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -372,6 +372,40 @@ pub(crate) mod on_device {
+                 "{name}"
+             );
+ 
++            // A second split draw in the same rendering still orders every triangle,
++            // but no longer needs to store and reload the attachment between draws.
++            let counters = device.counters();
++            let before = counters.metrics().fetch_restarts_skipped;
++            let (drew, pair) = pass_with_triangles(
++                (name, &device, &queue),
++                &state,
++                (&color, [0, 0]),
++                clear,
++                2,
++                (2, 1, None),
++            );
++            drew.expect("two split draws");
++            assert_eq!(pair.in_place_reads, 4, "{name}: four triangles");
++            assert_eq!(pair.copies, 0, "{name}: no shadow copies");
++            assert_eq!(
++                pair.interrupts, counted.interrupts,
++                "{name}: no new restart"
++            );
++            assert_eq!(
++                counters.metrics().fetch_restarts_skipped - before,
++                1,
++                "{name}: only the second draw can skip its restart"
++            );
++            let texel: Vec<u8> = [40u32, 80, 120, 241]
++                .into_iter()
++                .flat_map(u32::to_le_bytes)
++                .collect();
++            assert_eq!(
++                read(&color, 16),
++                texel.repeat((SIDE * SIDE) as usize),
++                "{name}: both draws see every earlier write"
++            );
++
+             let mut buffers = Buffers::new(&device);
+             let visibility = buffers.of(&device, &[0; 8]);
+             let (drew, counted) = pass_with_triangles(

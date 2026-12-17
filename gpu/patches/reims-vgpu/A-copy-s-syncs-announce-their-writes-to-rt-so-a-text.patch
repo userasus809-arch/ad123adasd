@@ -23,14 +23,14 @@ Signed-off-by: declan-wright <177784234+declan-wright@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../src/rt_platform/buffer.rs                 |   9 ++
- .../src/rt_platform/copied.rs                 | 119 +++++++++++++++++-
- 2 files changed, 123 insertions(+), 5 deletions(-)
+ .../src/rt_platform/copied.rs                 | 115 +++++++++++++++++-
+ 2 files changed, 121 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 1c72af411da9df826a504a885c46f30219267e42..6b5c2c857239f76f187c4b51dbaf2b79596e2d4d 100644
+index 122b16ba37868b7a0d4ffa95adadd05a6f9d0270..5777782cf55a457352628e56f8584f5d580864c0 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -1298,6 +1298,15 @@ fn copy_in(sel: &'static str, buffer: &RtObj<RtBuffer>, bytes: HostRange<'_>) {
+@@ -1376,6 +1376,15 @@ fn copy_in(sel: &'static str, buffer: &RtObj<RtBuffer>, bytes: HostRange<'_>) {
      unsafe {
          std::ptr::copy_nonoverlapping(bytes.ptr().as_ptr::<u8>(), contents.as_ptr(), length);
      }
@@ -47,10 +47,10 @@ index 1c72af411da9df826a504a885c46f30219267e42..6b5c2c857239f76f187c4b51dbaf2b79
          && let Err(error) = buffer.rt().did_modify_range(0, bytes.len())
      {
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0e2f3e754 100644
+index 384b3ed11d7ed3a141a0ee61465dc4398babd5dd..38b9a25ba9a7b7a20c5fbf59bda076f7a1439c80 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-@@ -98,6 +98,14 @@
+@@ -169,6 +169,14 @@
  //!   declares, an escaped copy among them ("Declared to rt"). A copy of pages whose GPU writes
  //!   are dropped has no base: the chunks its uses reach are written from the pages as they are
  //!   instead, or the whole of it ("Writes dropped").
@@ -65,7 +65,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0
  //! - **Merged back at the completions of the command buffers that can write it** ([`merging`],
  //!   the first of the command buffer's completed handlers, so before core's and before a waiter
  //!   returns): every byte of the copy in a chunk the work can write that differs from the base
-@@ -551,6 +559,11 @@ pub(super) unsafe fn import(
+@@ -685,6 +693,11 @@ pub(super) unsafe fn import(
  ) -> Result<rt::Block, Uncopied> {
      let block = (device.take_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
      let copy = block.contents.ok_or(Uncopied::Unmapped)?;
@@ -77,43 +77,36 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0
      let (id, taken, cap) = (block.id, block.clone(), block.len.to_usize());
      // SAFETY: the caller's; the block's `cap` bytes from `copy` are rt's mapping of it, 64 KiB
      // aligned and taken for the copy alone, mapped while a handle of it lives, which the copy
-@@ -1263,11 +1276,12 @@ impl Copied {
-             Kind::Drops => return self.copy_drops(chunks, writes),
-             Kind::Unchanging { .. } => return (0, 0),
-         }
--        let mut base = self.base.lock();
-+        let mut held = self.base.lock();
-         let mut now = [0_u64; WORDS];
-         let mut written = 0;
-         let mut scanned = 0;
--        let base = base.as_chunks_mut::<WORDS>().0;
+@@ -1771,6 +1784,7 @@ impl Copied {
+         let mut writes = writes.map(|set| set.chunks(&none, self.len).peekable());
+         let (mut now, mut agreed) = ([0_u64; WORDS], [0_u64; WORDS]);
+         let (mut written, mut scanned, mut made) = (0_u64, 0_u64, 0_usize);
 +        let mut runs = Runs::default();
-+        let base = held.as_chunks_mut::<WORDS>().0;
          for chunk in chunks.flatten() {
              scanned += CHUNK.to_u64();
-             let was = &mut base[chunk];
-@@ -1277,6 +1291,7 @@ impl Copied {
-             if now == *was {
-                 continue;
-             }
-+            runs.add(chunk);
-             for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
-                 if now != was {
-                     // SAFETY: the word lies in the copy's first bytes, the length of the pages,
-@@ -1288,6 +1303,12 @@ impl Copied {
+             let at = chunk * CHUNK;
+@@ -1786,6 +1800,7 @@ impl Copied {
                  }
-             }
+             };
+             if now != *was {
++                runs.add(chunk);
+                 for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+                     if word != was {
+                         // SAFETY: the word lies in the copy's first bytes, the length of the
+@@ -1810,6 +1825,12 @@ impl Copied {
+         if made > 0 && self.block.is_some() {
+             gauge_rose(&BASE_BYTES, BASE_MOST_KIB_CODE, (made * CHUNK).to_u64());
          }
 +        // Announced while the baseline still reads as taken: a second sync cannot see the bytes
 +        // as already synced, and submit a texture read, before rt learns of the write. The lock
 +        // order is a copy's baseline then rt's work lock; no path holds rt's work lock and takes
 +        // a copy's (rt runs the platform's handlers with no lock held).
 +        runs.announce(self);
-+        drop(held);
++        drop(base);
          (written, scanned)
      }
  
-@@ -1303,10 +1324,14 @@ impl Copied {
+@@ -1825,10 +1846,14 @@ impl Copied {
      /// in flight (`gpu_dirty`); else each chunk of `chunks` as it is, with no compare. The bytes
      /// written, twice.
      fn copy_drops(&self, chunks: impl Iterator<Item = Range<usize>>, writes: bool) -> (u64, u64) {
@@ -129,7 +122,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0
              return (len, len);
          }
          let dirty = self.gpu_dirty.swap(false, Ordering::AcqRel);
-@@ -1315,14 +1340,18 @@ impl Copied {
+@@ -1837,14 +1862,18 @@ impl Copied {
              if self.writers_in_flight.load(Ordering::Acquire) > 0 {
                  self.gpu_dirty.store(true, Ordering::Release);
              }
@@ -148,7 +141,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0
              // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
              // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
              // write at any time is read.
-@@ -1335,6 +1364,8 @@ impl Copied {
+@@ -1857,6 +1886,8 @@ impl Copied {
              }
              written += (past - at).to_u64();
          }
@@ -157,7 +150,7 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0
          (written, written)
      }
  
-@@ -1374,8 +1405,23 @@ impl Copied {
+@@ -1899,8 +1930,23 @@ impl Copied {
      /// Writes the whole of the pages into the copy again, the GPU's writes to it put back ("Writes
      /// dropped", "Unchanging pages"); the pages are never written: the bytes written.
      fn copy_whole(&self) -> u64 {
@@ -183,8 +176,8 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0
      }
  
      /// [`Self::copy_whole`] with [`Self::base`] already locked.
-@@ -1388,6 +1434,47 @@ impl Copied {
-     }
+@@ -1932,6 +1978,47 @@ fn texture_span(
+     Some((buf_offset, span))
  }
  
 +/// The runs of chunks a sync wrote into a copy, joined where they touch, for its announcement to
@@ -231,9 +224,9 @@ index 7bed33a676d3356ca78d60a5ad8289f1b99be1e1..d6eada65c811d296d987216ea16f1ba0
  /// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
  /// read.
  ///
-@@ -2033,4 +2120,26 @@ mod tests {
-             "the chunk read alone again"
-         );
+@@ -3169,4 +3256,26 @@ mod tests {
+         assert_eq!(u2.reads, Ranges::All);
+         assert!(!u2.is_written());
      }
 +
 +    /// A sync's runs of written chunks join where they touch, and past [`MAX_RUNS`] apart become

@@ -72,10 +72,10 @@ index 4db5180701e58fb80aaba8140b21ae358d7178e1..e21aaccd6f1ee7c658bb35afbcbfceac
  		queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
  	MTLSharedEventNotificationBlock copied = [block copy];
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index d9e6b53afc45d9f3de897437af578369cd2cc29d..7c373a8eceaf7ccb0423d8812a15cc4d6a5e3790 100644
+index 3bef1c38f503cffb3415d3c8b6a6b87c0a9d2a15..d1ec95fef0f23c85a7a43b29cfaf70ea29c498cc 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -12665,7 +12665,7 @@ void test_reply_reader_reflection()
+@@ -12902,7 +12902,7 @@ void test_reply_reader_reflection()
  // registered at, as Metal's do (measured on the M3 Max). The host posts it on the queue's
  // completion ring, whose reader hands it to the device's, where the event listens. A lower
  // value leaves the value; a block registered at a value reached fires at once, on its queue.
@@ -84,7 +84,7 @@ index d9e6b53afc45d9f3de897437af578369cd2cc29d..7c373a8eceaf7ccb0423d8812a15cc4d
  {
  	// The readers are declared before the inner pool so they outlive the autoreleased
  	// event, whose dealloc deregisters its listener from the device's reader (as the
-@@ -12691,7 +12691,11 @@ void test_reply_reader_event()
+@@ -12928,7 +12928,11 @@ void test_reply_reader_event()
  	dispatch_queue_t lq = dispatch_queue_create("rgfx.test.listener", DISPATCH_QUEUE_SERIAL);
  	static char onListener;
  	dispatch_queue_set_specific(lq, &onListener, &onListener, nullptr);
@@ -97,7 +97,7 @@ index d9e6b53afc45d9f3de897437af578369cd2cc29d..7c373a8eceaf7ccb0423d8812a15cc4d
  	dispatch_semaphore_t fired = dispatch_semaphore_create(0);
  	__block uint64_t notified = 0;
  	__block bool onItsQueue = false;
-@@ -24159,7 +24163,9 @@ int main(int argc, char **argv)
+@@ -25460,7 +25464,9 @@ int main(int argc, char **argv)
  		test_queue_carries_allocated_offsets();
  		test_reply_reader_completion();
  		test_reply_reader_reflection();

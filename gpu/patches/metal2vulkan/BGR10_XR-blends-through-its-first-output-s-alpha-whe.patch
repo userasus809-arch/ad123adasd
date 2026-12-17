@@ -11,11 +11,14 @@ attachment count at the limit), its output carries the clamped source alpha in i
 and blends with SRC_ALPHA / ONE_MINUS_SRC_ALPHA. A single attachment on a dual-source profile
 keeps its path.
 
+ExtendedUnormColor encodes first_alpha. Bump ARTIFACT_FORMAT_VERSION to 631.
+
 iDroid: 51a400f (#128)
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/metal2vulkan/src/cache/codec.rs        |  2 +-
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
  .../lower/stage_io/extended_unorm_color.rs    |  5 +
  .../metal2vulkan/src/pipeline/color_writes.rs | 15 ++-
  crates/metal2vulkan/src/pipeline/compile.rs   |  2 +-
@@ -25,13 +28,13 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  .../metal2vulkan/src/pipeline/lower_inputs.rs | 16 +++
  crates/metal2vulkan/src/pipeline/testing.rs   |  2 +-
  .../metal2vulkan/src/tests/engine_fragment.rs |  2 +-
- 10 files changed, 210 insertions(+), 21 deletions(-)
+ 11 files changed, 211 insertions(+), 22 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
-index 0caeee0e56e95a72a438a57f854b606991fc8d69..aab6107e99b2e6429f9bf1b11c9fa608b6f1d170 100644
+index b86e9fbfa6ff24cb90e29b0a2f3cce2f0e692603..33d9cb1912ba9c4bc6b87bbda71800610ca11f4c 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
 +++ b/crates/metal2vulkan/src/cache/codec.rs
-@@ -1137,7 +1137,7 @@ codec_struct! {
+@@ -1144,7 +1144,7 @@ codec_struct! {
      DepthCompares { samplers, clamped }
      WordField { shift, bits }
      ExtendedRangeColor { form, blended, nearest_even }
@@ -40,11 +43,24 @@ index 0caeee0e56e95a72a438a57f854b606991fc8d69..aab6107e99b2e6429f9bf1b11c9fa608
      ExtendedUnormBlend {
          source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha,
          alpha_operation,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 0ae222b522a99749fb37abd945470c7daca1e69e..744b50e63d2ec7fec8e031dfd00c37147b559f04 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2469;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 630;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 631;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index daa52ee4b6517c473ce86a0db8658d02d16c441a..54a37c9b0809b61148cfa5b908db2cc2a4afb950 100644
+index ab147a631d0549c64037cdcaf56ec7e7b2ae7871..3658022da003c5dd7234aada2129fcb493b4873e 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-@@ -168,6 +168,11 @@ pub(super) fn encode(
+@@ -170,6 +170,11 @@ pub(super) fn encode(
              }
          };
      }
@@ -57,10 +73,10 @@ index daa52ee4b6517c473ce86a0db8658d02d16c441a..54a37c9b0809b61148cfa5b908db2cc2
      fb.vector_shuffle(fractions, one, &[0, 1, 2, 7])
  }
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
-index b0442871f8940bf56406a778f6d67c915886fa72..ab0844039706b7d3fe5134095708492c0ca7805c 100644
+index 76adea755ddeb70fdf9c2e09fed9100a20112c3e..8ad4283f17a7a3cd9a840234c42c857d4dd4b7cc 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
 +++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
-@@ -293,7 +293,7 @@ pub(crate) fn check(
+@@ -377,7 +377,7 @@ pub(crate) fn check(
      });
      if writes_hold(fragment, colors, (alpha_to_coverage, rounding), p)
          && wanted_extended_range(fragment, colors, rounding) == io.extended_range_colors
@@ -69,7 +85,7 @@ index b0442871f8940bf56406a778f6d67c915886fa72..ab0844039706b7d3fe5134095708492c
          && wanted_word_colors(fragment, colors, alpha_to_coverage, p) == io.word_colors
          && wanted_rotated(fragment, colors, p) == io.rotated_colors
          && wanted_alpha_in_red(fragment, colors, p) == io.alpha_in_red_colors
-@@ -342,6 +342,7 @@ pub(crate) fn extended_unorm_blended(c: &ColorAttachmentDescriptor) -> bool {
+@@ -426,6 +426,7 @@ pub(crate) fn extended_unorm_blended(c: &ColorAttachmentDescriptor) -> bool {
  /// with its alpha plane's Vulkan color attachment (`metal::format::second_plane_attachments`).
  pub(crate) fn extended_unorm_colors(
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -77,7 +93,7 @@ index b0442871f8940bf56406a778f6d67c915886fa72..ab0844039706b7d3fe5134095708492c
  ) -> BTreeMap<u32, ExtendedUnormColor> {
      let formats: Vec<Option<metal::PixelFormat>> =
          colors.iter().map(|c| c.map(|c| c.pixel_format)).collect();
-@@ -365,6 +366,9 @@ pub(crate) fn extended_unorm_colors(
+@@ -449,6 +450,9 @@ pub(crate) fn extended_unorm_colors(
                  Some(&plane) => write.with_plane(plane),
                  None => write,
              };
@@ -87,7 +103,7 @@ index b0442871f8940bf56406a778f6d67c915886fa72..ab0844039706b7d3fe5134095708492c
              Some((i as u32, write))
          })
          .collect()
-@@ -378,9 +382,10 @@ pub(crate) fn extended_unorm_colors(
+@@ -462,9 +466,10 @@ pub(crate) fn extended_unorm_colors(
  pub(crate) fn wanted_extended_unorm(
      fragment: &FunctionArtifact,
      colors: &[Option<ColorAttachmentDescriptor>],
@@ -99,7 +115,7 @@ index b0442871f8940bf56406a778f6d67c915886fa72..ab0844039706b7d3fe5134095708492c
      out.retain(|a, _| used.contains(a));
      out
  }
-@@ -662,7 +667,11 @@ pub(crate) fn rotated_factors(
+@@ -746,7 +751,11 @@ pub(crate) fn rotated_factors(
                  if !extended_unorm_blended(c) {
                      return None;
                  }
@@ -113,7 +129,7 @@ index b0442871f8940bf56406a778f6d67c915886fa72..ab0844039706b7d3fe5134095708492c
              }
              if !metal::format::rotated_channels(c.pixel_format) {
 diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
-index 37c31cf03817a966a81c436590246d80a6826a0e..bb6ac9471270f75b54174fd24728d2ef6b3ae9e6 100644
+index 7cdee7f745c96512199b232a272e5559c4e1314f..d005ad0c151c34db23a55a6735e4381d8ebf403a 100644
 --- a/crates/metal2vulkan/src/pipeline/compile.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile.rs
 @@ -2492,7 +2492,7 @@ pub(crate) fn fragment_inputs(
@@ -126,10 +142,10 @@ index 37c31cf03817a966a81c436590246d80a6826a0e..bb6ac9471270f75b54174fd24728d2ef
          crate::pipeline::color_writes::word_colors(d.color_attachments, d.alpha_to_coverage, p);
      if v.input_attachments || v.tile_image_attachments {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b695f3e53fa 100644
+index d89c7856b699cbb259a7d0c29bf9c413f4fe7aa9..e804ca90e7e9d62b06b7f7f82ce3719d11b8d196 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-@@ -158,9 +158,60 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
+@@ -160,9 +160,60 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
      factor_value(pf, f, false, 0.0, 0.0).is_some()
  }
  
@@ -192,7 +208,7 @@ index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b69
      use vk::BlendFactor as V;
      use BlendFactor as F;
      // The color plane reads the source's alpha from the first output's alpha lane, and no
-@@ -177,6 +228,8 @@ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
+@@ -179,6 +230,8 @@ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
      Some(match f {
          F::Zero => Read::Constant(V::ZERO),
          F::One => Read::Constant(V::ONE),
@@ -201,7 +217,7 @@ index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b69
          F::SourceAlpha => Read::Synthesized(true, false),
          F::OneMinusSourceAlpha => Read::Synthesized(true, true),
          // An alpha term's source color factor is the source's alpha.
-@@ -220,7 +273,11 @@ fn weighs(op: BlendOperation) -> bool {
+@@ -222,7 +275,11 @@ fn weighs(op: BlendOperation) -> bool {
  /// Where Vulkan reads the destination factors of Metal's blend `b` at an attachment of `pf`,
  /// the color term's and `BGRA10_XR`'s alpha term's (a term whose operation takes no factor reads
  /// none: one), and Vulkan's operations; `None` where the blend is not covered (the module docs).
@@ -214,7 +230,7 @@ index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b69
      let rgb_op = operation(b.rgb_operation)?;
      // `BGR10_XR` stores no alpha: its alpha terms are not Metal's to blend.
      let alpha_op = match four(pf) {
-@@ -239,7 +296,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+@@ -241,7 +298,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
          if !folds(pf, src) {
              return None;
          }
@@ -223,7 +239,7 @@ index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b69
      }
      Some((out, [rgb_op, alpha_op]))
  }
-@@ -247,7 +304,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+@@ -249,7 +306,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
  /// Whether link blends an attachment of `pf` under Metal's blend `b` (the module docs): its
  /// factors and operations are covered. A blend a device lacks the features for is not told apart.
  pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
@@ -231,8 +247,8 @@ index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b69
 +    plane_multiply(pf, b) || reads(pf, b, false).is_some()
  }
  
- /// For a mask `s` in `[0, 1]` and a normalized destination code `d` the product encodes as
-@@ -350,9 +407,21 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
+ /// Whether Metal's blend `b` at an attachment of `pf` is the two-plane multiply:
+@@ -355,9 +412,21 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
  /// is Metal's (naming `FormatCause::TwoPlaneBlend` for `RGB10A8_2P_XR10`),
  /// `Unsupported{DualSourceBlending, Feature(DualSrcBlend)}` where a second output gives it and
  /// the device has no dual-source blending, and the descriptor's own errors.
@@ -254,7 +270,7 @@ index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b69
  ) -> Result<Option<ExtendedBlend>, Error> {
      use vk::BlendFactor as V;
      // Metal 4's placeholders resolve to their slot's own default first.
-@@ -384,7 +453,7 @@ pub(crate) fn extended_blend(
+@@ -389,7 +458,7 @@ pub(crate) fn extended_blend(
              lanes: None,
          }));
      }
@@ -263,7 +279,7 @@ index d33fde4d1c49334e3564c5f5a07498b49638f79b..071954f530051605d6bec942593b2b69
      let synthesized = reads.iter().any(|r| matches!(r, Read::Synthesized(..)));
      let factor = |r: Read| match r {
          Read::Constant(v) => v,
-@@ -395,21 +464,27 @@ pub(crate) fn extended_blend(
+@@ -400,21 +469,27 @@ pub(crate) fn extended_blend(
          Read::Alpha(false) => V::SRC_ALPHA,
          Read::Alpha(true) => V::ONE_MINUS_SRC_ALPHA,
      };
@@ -413,10 +429,10 @@ index 2f63b8fc7b470db5c809d3417bb3ef173c6fbf9a..fab434a8d532859c8c10e973721d99a3
                          };
                          let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
 diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
-index 12c9cf22b2bbbc69ee2200c7277c2ee79d9de3d8..b0fbc76665d13b6269283fbdf427e0800585f384 100644
+index 70dd521591867be53f148b100401647b16c843e2..46f44bd9f7283282a15291d43ef82370f467c7c0 100644
 --- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
 +++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
-@@ -843,6 +843,12 @@ pub struct ExtendedUnormColor {
+@@ -852,6 +852,12 @@ pub struct ExtendedUnormColor {
      /// (`lower::stage_io::extended_unorm_color`): `None` for every other format.
      #[cfg_attr(feature = "serde", serde(default))]
      pub plane: Option<u32>,
@@ -429,7 +445,7 @@ index 12c9cf22b2bbbc69ee2200c7277c2ee79d9de3d8..b0fbc76665d13b6269283fbdf427e080
  }
  
  impl ExtendedUnormColor {
-@@ -852,6 +858,7 @@ impl ExtendedUnormColor {
+@@ -861,6 +867,7 @@ impl ExtendedUnormColor {
              pixel_format,
              blend: None,
              plane: None,
@@ -437,7 +453,7 @@ index 12c9cf22b2bbbc69ee2200c7277c2ee79d9de3d8..b0fbc76665d13b6269283fbdf427e080
          }
      }
  
-@@ -871,6 +878,15 @@ impl ExtendedUnormColor {
+@@ -880,6 +887,15 @@ impl ExtendedUnormColor {
              ..self
          }
      }

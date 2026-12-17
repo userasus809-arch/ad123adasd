@@ -35,10 +35,10 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  12 files changed, 370 insertions(+), 159 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 9a2377d6284af41e1745e354d7b34cae74d3b351..c99cef11f7ff63e2c73fe06901df0c93b4743544 100644
+index 1d9357c512dd98dce5564751f56cdf49a1031eaf..869e2099f40ff1cb5fb7c485907ad7598eae8e04 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1283,8 +1283,12 @@ impl Pass {
+@@ -1419,8 +1419,12 @@ impl Pass {
                      if texture.emulation() == FormatEmulation::ExtendedRangeUnorm =>
                  {
                      vk::ClearValue {
@@ -53,7 +53,7 @@ index 9a2377d6284af41e1745e354d7b34cae74d3b351..c99cef11f7ff63e2c73fe06901df0c93
                      }
                  }
                  LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
-@@ -1548,6 +1552,12 @@ impl Pass {
+@@ -1691,6 +1695,12 @@ impl Pass {
                  t.layout = vk::ImageLayout::GENERAL;
              }
          }
@@ -67,10 +67,10 @@ index 9a2377d6284af41e1745e354d7b34cae74d3b351..c99cef11f7ff63e2c73fe06901df0c93
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 7a136ab4a88d4b97d5e802535ecf3d16971ea81c..7e62f3f6aa063c000afd196c80973165b00a3f4c 100644
+index 3da40ff9b4f80fd4a3c82b77aec54154bf5f2707..e36a580609b624c9f3daa31e39f3df75e8fd6759 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -399,6 +399,10 @@ pub(crate) struct Draws {
+@@ -430,6 +430,10 @@ pub(crate) struct Draws {
      /// (`crate::pipeline::reads_input_attachments`): the content's pipelines are made with the
      /// device's layout of them, and a draw of it binds its pass's set 3 first.
      pub(crate) inputs: bool,
@@ -81,7 +81,7 @@ index 7a136ab4a88d4b97d5e802535ecf3d16971ea81c..7e62f3f6aa063c000afd196c80973165
      /// Whether a function writes through an address that is not one of its slots.
      pub(crate) writes_unbound: bool,
      /// Whether a function may reach a texture through its storage image through something other
-@@ -1796,6 +1800,7 @@ fn draws(
+@@ -1954,6 +1958,7 @@ fn draws(
          handle_float_images: translated.handle_float_images,
          planes: reads_second_planes(&pipeline.layout.sets),
          inputs: reads_input_attachments(&pipeline.layout.sets),
@@ -89,7 +89,7 @@ index 7a136ab4a88d4b97d5e802535ecf3d16971ea81c..7e62f3f6aa063c000afd196c80973165
          writes_unbound: translated.writes_unbound_resources,
          unbound_storage: translated.unbound_storage_textures,
          reaches_unbound: translated.reaches_unbound_handles,
-@@ -2207,6 +2212,26 @@ struct Content {
+@@ -2367,6 +2372,26 @@ struct Content {
      mesh: Option<MeshThreads>,
  }
  
@@ -116,20 +116,22 @@ index 7a136ab4a88d4b97d5e802535ecf3d16971ea81c..7e62f3f6aa063c000afd196c80973165
  impl RenderCompiled {
      /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
      /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
-@@ -2225,12 +2250,15 @@ impl RenderCompiled {
-         let pipeline = translating(core, || translator.compile_render_pipeline(lowered, budget))
-             .map_err(Error::translation)?;
+@@ -2388,13 +2413,16 @@ impl RenderCompiled {
+         })
+         .map_err(Error::translation)?;
          let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
 -            true => {
 -                let bare = bare()?;
--                let compiled =
--                    translating(core, || translator.compile_render_pipeline(&bare, budget));
+-                let compiled = translating(core, of, || {
+-                    translator.compile_render_pipeline(&bare, budget)
+-                });
 -                Some(compiled.map_err(Error::translation)?)
 -            }
 +            true => match bare() {
 +                Ok(bare) => {
-+                    let compiled =
-+                        translating(core, || translator.compile_render_pipeline(&bare, budget));
++                    let compiled = translating(core, of, || {
++                        translator.compile_render_pipeline(&bare, budget)
++                    });
 +                    Some(compiled.map_err(Error::translation)?)
 +                }
 +                Err(error) if is_in_place_plane_fetch_refusal(&error) => None,
@@ -138,7 +140,7 @@ index 7a136ab4a88d4b97d5e802535ecf3d16971ea81c..7e62f3f6aa063c000afd196c80973165
              false => None,
          };
          // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
-@@ -2331,7 +2359,7 @@ impl RenderCompiled {
+@@ -2496,7 +2524,7 @@ impl RenderCompiled {
              .supports_non_zero_first_instance;
          let window = translator.profile().push_window();
          let window = (nonzero_first_instance, window);
@@ -147,7 +149,7 @@ index 7a136ab4a88d4b97d5e802535ecf3d16971ea81c..7e62f3f6aa063c000afd196c80973165
              draws(pipeline, window, content.made_for.0, mesh.is_some())?;
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
-@@ -2411,20 +2439,35 @@ impl RenderCompiled {
+@@ -2576,20 +2604,35 @@ impl RenderCompiled {
              let pass = passes.compat(core, &fixed.form(), true)?;
              let bare_pass = passes.compat(core, &fixed.form(), false)?;
              let twin = words.is_some();
@@ -195,20 +197,11 @@ index 7a136ab4a88d4b97d5e802535ecf3d16971ea81c..7e62f3f6aa063c000afd196c80973165
          })();
          let (pass, bare) = match made {
              Ok(made) => made,
-@@ -2997,7 +3040,7 @@ impl RenderCompiled {
-         // Of the own inputs form on a device with the rasterization-order feature: the flag its
-         // subpass's matches (`crate::render_pass`), under which a fragment's colour read answers
-         // every earlier fragment of its own draw that covers its pixel, as Metal's does.
--        let ordered_blend = inputs && self.bare.is_some() && core.raster_order;
-+        let ordered_blend = inputs && self.pass.is_some() && core.raster_order;
-         if ordered_blend {
-             blend = blend.flags(
-                 vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index b7ef53a13a38ece7e9c01a16a9b5c7cd7fce2e14..7528021448b9dd0e8c23be52144973d9eda84bfb 100644
+index d0aa423e68b2be75d16c7a33e9d44fcea19eb150..19aa0ef3df9e5bdf1e4fdb79b9f90bee6ed70fe4 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3013,10 +3013,10 @@ impl RenderCommandEncoder {
+@@ -3052,10 +3052,10 @@ impl RenderCommandEncoder {
              .expect("an encoder holds its command buffer's recording until it ends");
          if self.inputs.is_none() {
              let set = building.input_set(core)?;
@@ -223,7 +216,7 @@ index b7ef53a13a38ece7e9c01a16a9b5c7cd7fce2e14..7528021448b9dd0e8c23be52144973d9
                  .take(IN_PLACE_COLORS as usize)
                  .enumerate()
                  .filter_map(|(color, t)| {
-@@ -3027,6 +3027,18 @@ impl RenderCommandEncoder {
+@@ -3066,6 +3066,18 @@ impl RenderCommandEncoder {
                      Some((color as u32, [info]))
                  })
                  .collect();
@@ -242,7 +235,7 @@ index b7ef53a13a38ece7e9c01a16a9b5c7cd7fce2e14..7528021448b9dd0e8c23be52144973d9
              let writes: Vec<vk::WriteDescriptorSet> = (infos.iter())
                  .map(|(color, info)| {
                      vk::WriteDescriptorSet::default()
-@@ -5109,6 +5121,11 @@ impl RenderCommandEncoder {
+@@ -5224,6 +5236,11 @@ impl RenderCommandEncoder {
                  .texture(slot)
                  .is_some_and(|t| t.held_as_words())
          });
@@ -254,7 +247,7 @@ index b7ef53a13a38ece7e9c01a16a9b5c7cd7fce2e14..7528021448b9dd0e8c23be52144973d9
          let pipeline = compiled.pipeline(topology, self.raster, words, self.own_inputs())?;
          let shapes = indirect.shapes(
              &self.core,
-@@ -5286,6 +5303,9 @@ impl RenderCommandEncoder {
+@@ -5405,6 +5422,9 @@ impl RenderCommandEncoder {
                      kind: DrawKind::FetchedAttachment,
                  }))
              };
@@ -264,7 +257,7 @@ index b7ef53a13a38ece7e9c01a16a9b5c7cd7fce2e14..7528021448b9dd0e8c23be52144973d9
              let Some(target) = (self.pass.colors.get(color as usize)).and_then(Option::as_ref)
              else {
                  return fetched();
-@@ -5293,11 +5313,19 @@ impl RenderCommandEncoder {
+@@ -5412,11 +5432,19 @@ impl RenderCommandEncoder {
              // Without the loop, a colour the pass renders as its own input attachment, which the
              // function reads through that input where its word says so, is read in place: where
              // its image holds the format itself, so the input, an attachment view, reads what the
@@ -288,7 +281,7 @@ index b7ef53a13a38ece7e9c01a16a9b5c7cd7fce2e14..7528021448b9dd0e8c23be52144973d9
              let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
                  || (self.core.tile_image_color_read
                      && target.stand_in.is_none()
-@@ -5305,7 +5333,7 @@ impl RenderCommandEncoder {
+@@ -5424,7 +5452,7 @@ impl RenderCommandEncoder {
                      && draws.planes_fetched.binary_search(&color).is_err());
              if in_place_pass
                  && draws.in_place_colors.binary_search(&color).is_ok()
@@ -298,10 +291,10 @@ index b7ef53a13a38ece7e9c01a16a9b5c7cd7fce2e14..7528021448b9dd0e8c23be52144973d9
                  found.in_place.colors.push(color);
                  continue;
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 8f991b1ca3d0eaad5b5ac0d88454fc66f835d0ed..a1d976fd632f39ca4627c6264f8a209584b80384 100644
+index 3eb5b666a524d5f898a094713ad1ebd74f49f35e..42a296fdd1664e8ac4f91939f4b2a60829e3e619 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -148,8 +148,7 @@ impl Shape {
+@@ -167,8 +167,7 @@ impl Shape {
                  })
              })
              .collect();
@@ -311,7 +304,7 @@ index 8f991b1ca3d0eaad5b5ac0d88454fc66f835d0ed..a1d976fd632f39ca4627c6264f8a2095
          let format = match form.depth {
              vk::Format::UNDEFINED => form.stencil,
              depth => depth,
-@@ -576,12 +575,16 @@ pub(crate) fn own_input(t: &Target) -> bool {
+@@ -690,12 +689,16 @@ pub(crate) fn own_input(t: &Target) -> bool {
          && t.attachment.input()
  }
  
@@ -332,8 +325,8 @@ index 8f991b1ca3d0eaad5b5ac0d88454fc66f835d0ed..a1d976fd632f39ca4627c6264f8a2095
 +    colors_ok && planes_ok
  }
  
- /// What a pass's begins name: its render pass object, and the twin that loads every attachment;
-@@ -796,9 +799,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+ /// What a pass's begins name: its render pass object, and the twin that loads every attachment,
+@@ -942,9 +945,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
              stencil_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
          )
      });
@@ -358,10 +351,10 @@ index be8d83b2a7adf39391e7eb7a1987df1e1e04211e..c3063723f60a5bf4141025cebe58f2b4
          unbound_storage: false,
          reaches_unbound: false,
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index 806e134ebe13ea13b09e77421b0dc4973b3f1378..7ca4e6c5ec1a6ff64a0259793a0a16ace421e273 100644
+index 4dc15755e5585fb43011e92bc9986fdfb4126344..4d58e16d4b4a2f24a9144d4e4f7eb3bcf676f2f5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-@@ -50,10 +50,10 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
+@@ -64,10 +64,10 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
      let (_, inputs) = own.references();
      assert!(inputs == Some(vec![each(A), None, each(B), each(A)]));
      assert!(own.inputs_are_colors());
@@ -375,10 +368,10 @@ index 806e134ebe13ea13b09e77421b0dc4973b3f1378..7ca4e6c5ec1a6ff64a0259793a0a16ac
      let (_, inputs) = Shape::of(&form(&[], 0, D, NONE), true).references();
      assert!(inputs == Some(Vec::new()));
 diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23d7d88e0e 100644
+index 85fc08d9902d4d67797e474169589aeeea8412fe..740199c44615c96627b96c54ac0f49c6eb033948 100644
 --- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-@@ -27,10 +27,9 @@
+@@ -30,10 +30,9 @@
  //!   each plane so, with nothing copied, and elsewhere with its copies counted;
  //! - such a texture of render-target usage alone, which shaders do not read, is no element of set
  //!   2: a kernel a guest gives it to anyway is refused at a slot that reads it
@@ -392,7 +385,7 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
  //! - no texture or view of the `_sRGB` twins inside the translator's extended-range format range,
  //!   `RGB10A8_2P_XR10_sRGB` and `BGRA10_XR_sRGB`, is made, so no word names either.
  //!
-@@ -44,7 +43,6 @@ mod on_device {
+@@ -47,7 +46,6 @@ mod on_device {
      use crate::tests::command::on_device::each_device;
      use crate::tests::draw::on_device::{library, read, run, state, Buffers, SIDE};
      use crate::tests::labels::Label;
@@ -400,15 +393,15 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
      use crate::texture::TextureObject;
      use crate::{
          BufferLayout, ClearColor, ColorAttachmentDescriptor, ComputePipelineDescriptor, Device,
-@@ -54,7 +52,6 @@ mod on_device {
-         StorageMode, Texture, TextureDescriptor, TexturePlace, TextureSwizzle,
+@@ -58,7 +56,6 @@ mod on_device {
          TextureSwizzleChannels, TextureType, TextureUsage,
      };
+     use ash::vk::Handle;
 -    use metal2vulkan::error::Feature;
      use metal2vulkan::metal::format::ExtendedRange;
      use metal2vulkan::metal::BlendFactor;
      use metal2vulkan_devtools::{engine_dir, fixtures_dir};
-@@ -840,13 +837,13 @@ mod on_device {
+@@ -954,13 +951,13 @@ mod on_device {
      /// plane's rows at the device's linear row rounding for its format, in place where the
      /// device's linear image lies there, or, where `apart`, one rounding past it, which every
      /// device holds in an image of its own (`OverCause::Pitch`, asserted); the second plane at its
@@ -424,7 +417,7 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
          use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
          let align = |format| {
              (device.minimum_linear_texture_alignment(format))
-@@ -889,7 +886,7 @@ mod on_device {
+@@ -1003,7 +1000,7 @@ mod on_device {
                  "{name}: a plane one rounding past its pitch is in place"
              );
          }
@@ -433,7 +426,7 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
      }
  
      /// The forms of [`surface_texture`]'s planes, each at a texture index of its own: in place
-@@ -945,7 +942,7 @@ mod on_device {
+@@ -1059,7 +1056,7 @@ mod on_device {
              // reaches a texture through a handle then reads set 2 there.
              let planed = || device.counters().gauges().two_plane_textures;
              let unplaned = planed();
@@ -442,7 +435,7 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
              assert_eq!(
                  planed(),
                  unplaned + 1,
-@@ -956,7 +953,7 @@ mod on_device {
+@@ -1070,7 +1067,7 @@ mod on_device {
              let mut buffers = Buffers::new(&device);
              for form in FORMS {
                  let before = planed();
@@ -451,7 +444,7 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
                      surface_texture(name, &device, TextureUsage::RENDER_TARGET, form);
                  assert_eq!(
                      planed(),
-@@ -1028,19 +1025,12 @@ mod on_device {
+@@ -1142,19 +1139,12 @@ mod on_device {
          });
      }
  
@@ -476,7 +469,7 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
          let Some(groups) = library(&engine_dir().join("color_groups.ll")) else {
              return;
          };
-@@ -1057,31 +1047,15 @@ mod on_device {
+@@ -1171,31 +1161,15 @@ mod on_device {
          d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
          each_device(Label::TwoPlaneSurfaceFetch, |name, _, device| {
              let looped = device.core().feedback_loop;
@@ -512,7 +505,7 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
                  let command_buffer = queue.command_buffer().expect("a command buffer");
                  let mut encoder = (command_buffer
                      .render_command_encoder(&pass(&[Some(&surfaced)], None)))
-@@ -1089,24 +1063,46 @@ mod on_device {
+@@ -1203,24 +1177,46 @@ mod on_device {
                  (encoder.set_render_pipeline_state(&state))
                      .unwrap_or_else(|e| panic!("{name}: {e}"));
                  let drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
@@ -576,10 +569,10 @@ index d80c3bb11062e64870341a039a11b1d984900ee9..3306d2031bd9e82670770beef44c1d23
              }
              drop((state, queue));
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db7438454ba3b 100644
+index eddecf7e28e8dddba2dafa3523b428e52f1abe30..05082d94a03c5df95111e638b8abb2019dc32d83 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2866,6 +2866,11 @@ pub(crate) struct Plan {
+@@ -2946,6 +2946,11 @@ pub(crate) struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -591,7 +584,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
  }
  
  impl Plan {
-@@ -2940,6 +2945,8 @@ impl Plan {
+@@ -3020,6 +3025,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -600,7 +593,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
              view_formats: self.view_formats.clone(),
              ..*self
          }
-@@ -2956,6 +2963,8 @@ impl Plan {
+@@ -3036,6 +3043,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -609,7 +602,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
              ..self.unextended()
          }
      }
-@@ -2972,6 +2981,7 @@ impl Plan {
+@@ -3052,6 +3061,7 @@ impl Plan {
      fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
          let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
          let looped = render && self.plane_loop;
@@ -617,7 +610,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
          let sampled = self.read || looped;
          let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
          if sampled {
-@@ -2983,6 +2993,9 @@ impl Plan {
+@@ -3063,6 +3073,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -627,7 +620,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
          Plan {
              format,
              usage,
-@@ -2991,10 +3004,11 @@ impl Plan {
+@@ -3071,10 +3084,11 @@ impl Plan {
              storage: false,
              alias: None,
              storage_reads: false,
@@ -643,7 +636,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
              },
              extended: false,
              attachment_word: None,
-@@ -3009,6 +3023,8 @@ impl Plan {
+@@ -3089,6 +3103,8 @@ impl Plan {
              linear_resolves: false,
              linear_loop: false,
              linear_inputs: false,
@@ -652,7 +645,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
              ..*self
          }
      }
-@@ -3148,6 +3164,7 @@ impl Plan {
+@@ -3228,6 +3244,7 @@ impl Plan {
              linear_loop,
              linear_inputs,
              plane_loop,
@@ -660,7 +653,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
          } = self;
          let mapping = |m: &vk::ComponentMapping| [m.r, m.g, m.b, m.a];
          let sampled_of = |s: &Option<(vk::ComponentMapping, vk::ImageAspectFlags)>| {
-@@ -3183,6 +3200,7 @@ impl Plan {
+@@ -3263,6 +3280,7 @@ impl Plan {
              ("linear_loop", *linear_loop == asked.linear_loop),
              ("linear_inputs", *linear_inputs == asked.linear_inputs),
              ("plane_loop", *plane_loop == asked.plane_loop),
@@ -668,7 +661,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
          ];
          let differ: Vec<&str> = (fields.iter())
              .filter(|(_, same)| !same)
-@@ -4080,22 +4098,30 @@ fn planned(
+@@ -4330,22 +4348,30 @@ fn planned(
      plan.attachment_reads = attachment_reads;
      plan.cube = cube;
      plan.resolves = resolves;
@@ -710,7 +703,7 @@ index b40958bb8da12c19ffc83d131c6fe18acec1d03c..0405074b628fe81d855a1feec61db743
      }
      if !plan.read && !attachment_reads {
          plan.sampled = None;
-@@ -4489,6 +4515,7 @@ fn form(
+@@ -4739,6 +4765,7 @@ fn form(
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -868,10 +861,10 @@ index ba04e32e446e7690f6ae61e91f70ce21299bb612..7ff3284cfb8eed586d7840bbc5397f74
      fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
  }
 diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
-index ab0844039706b7d3fe5134095708492c0ca7805c..d6ec5eaae953d6580bddb91a30ffdc9ec005efea 100644
+index 8ad4283f17a7a3cd9a840234c42c857d4dd4b7cc..52bbd6d434f4d6fb07cf2216059a8492a2b2e48b 100644
 --- a/crates/metal2vulkan/src/pipeline/color_writes.rs
 +++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
-@@ -475,8 +475,9 @@ pub(crate) fn word_colors(
+@@ -559,8 +559,9 @@ pub(crate) fn word_colors(
  /// alpha where `alpha_to_coverage`) on `p` that its render pass object takes as input attachments
  /// of their own index, with the numeric class each one's image reads as
  /// (`LoweringInputs::input_attachments`): those below `IN_PLACE_COLORS` whose image is of its
@@ -883,7 +876,7 @@ index ab0844039706b7d3fe5134095708492c0ca7805c..d6ec5eaae953d6580bddb91a30ffdc9e
  pub(crate) fn input_attachments(
      colors: &[Option<ColorAttachmentDescriptor>],
      alpha_to_coverage: bool,
-@@ -484,19 +485,27 @@ pub(crate) fn input_attachments(
+@@ -568,19 +569,27 @@ pub(crate) fn input_attachments(
  ) -> BTreeMap<u32, crate::pipeline::sym::SampledType> {
      let words = word_colors(colors, alpha_to_coverage, p);
      let bound = crate::pipeline::IN_PLACE_COLORS as usize;
@@ -924,7 +917,7 @@ index ab0844039706b7d3fe5134095708492c0ca7805c..d6ec5eaae953d6580bddb91a30ffdc9e
  }
  
  /// The word attachments the fragment stage `fragment` writes through output variables of
-@@ -669,9 +678,8 @@ pub(crate) fn rotated_factors(
+@@ -753,9 +762,8 @@ pub(crate) fn rotated_factors(
                  }
                  let first_alpha =
                      crate::pipeline::extended_blend::bgr10_uses_first_alpha(i as u32, colors, p);

@@ -65,6 +65,12 @@ func cbz64(from uint64, n uint32, to uint64) uint32 {
 	return 0xB4000000 | uint32(((to-from)>>2)&0x7FFFF)<<5 | n&0x1F
 }
 
+func adrpAdd(pc uint64, r uint32, addr uint64) (uint32, uint32) {
+	d := uint32((addr >> 12) - (pc >> 12))
+	return 0x90000000 | (d&3)<<29 | ((d>>2)&0x7ffff)<<5 | r,
+		0x91000000 | uint32(addr&4095)<<10 | r<<5 | r
+}
+
 // Code patches, by unslid address (a patch already made is left; expect, where given, is
 // what must be there otherwise, and so is what sum is of: the way to check the firmware's
 // instructions without having them here). New ones go here; `fwprep cache -patch-only` adds them to
@@ -199,6 +205,14 @@ var codePatches = []codePatch{
 	{addr: 0x2270457B8, phone: true, sum: "e26ea49c68fc940479701a30b6461dce4be53b016e1445afb0df5e47c2106f55",
 		words: []uint32{0xB5000099, branch(0x2270457BC, 0x22813F3C0) | 0x80000000,
 			0xAA1F03F7, branch(0x2270457C4, 0x227045888)}},
+	// SpringBoardHome's App Library normally uses Spotlight, whose
+	// indexers are disabled in launchd.go. In _setupLibrary load the
+	// SBHIconLibraryPredicateQueryEngine class from the 24B156 ObjC
+	// class list (0x1E181BD08) to search the icon model locally.
+	{addr: 0x1C5B15168, phone: true, sum: "b0c79a243ffeb5d6ee97e482931b92dfe3b5e0f526decef9d8d7066d70e32da5",
+		words: []uint32{0xD00DE828, 0xF9468500}},
+	{addr: layeredIconPC, phone: true, sum: "cbd3a71db7e0779fa7444a14bd29b2471c807d579adf0220b5f9013ff69ca85d",
+		words: layeredIconCache()},
 }
 
 const posterPC = 0x222D56470
@@ -211,10 +225,7 @@ func posterSnapshot() []uint32 {
 	var w []uint32
 	pc := func() uint64 { return posterPC + 4*uint64(len(w)) }
 	emit := func(words ...uint32) { w = append(w, words...) }
-	addr := func(r uint32, a uint64) { // adrp + add
-		d := uint32((a >> 12) - (pc() >> 12))
-		emit(0x90000000|(d&3)<<29|((d>>2)&0x7ffff)<<5|r, 0x91000000|uint32(a&4095)<<10|r<<5|r)
-	}
+	addr := func(r uint32, a uint64) { emit(adrpAdd(pc(), r, a)) }
 	call := func(a uint64) {
 		if delta := int64(a - pc()); delta >= -1<<27 && delta < 1<<27 {
 			emit(branch(pc(), a) | 0x80000000)
@@ -237,6 +248,41 @@ func posterSnapshot() []uint32 {
 	call(0x1849505FC) // UIGraphicsEndImageContext
 	call(0x22813F3D0) // objc_release_x24
 	emit(branch(pc(), 0x222D566B4))
+	return w
+}
+
+const layeredIconPC = 0x1C2059ED8
+
+// 24B156 ISShouldSkipCacheForIcon normally excludes all ISLayeredIcon
+// images. The calendar includes the rendered date in its cache key and
+// the clock hands are drawn separately. Keep the existing exclusions for
+// Siri and other layered icons. Class, selector and type names are from
+// the iPhone cache's Objective-C metadata and constant strings.
+func layeredIconCache() []uint32 {
+	var w []uint32
+	pc := func() uint64 { return layeredIconPC + 4*uint64(len(w)) }
+	emit := func(words ...uint32) { w = append(w, words...) }
+	call := func(a uint64) { emit(branch(pc(), a) | 0x80000000) }
+
+	emit(0xAA1303E0)                                   // x19 holds the icon
+	call(0x1C81195B0)                                  // objc_opt_class
+	emit(adrpAdd(pc(), 8, 0x1EE7F8470))                // ISLayeredIcon
+	emit(0xEB08001F)                                   // cmp x0, x8
+	emit(0x54000001 | uint32((0x1C2059F38-pc())/4)<<5) // b.ne: use cache
+	emit(0xAA1303E0)
+	emit(adrpAdd(pc(), 1, 0x1F62AE070)) // typeIdentifier
+	call(0x1C8000800)                   // objc_msgSend
+	call(0x1C81194C0)                   // objc_claimAutoreleasedReturnValue
+	emit(0xAA0003F4)                    // x20 is released by the existing tail
+	emit(cbz64(pc(), 20, 0x1C2059F40))  // no type: skip cache
+	emit(adrpAdd(pc(), 2, 0x1E6F8A180)) // com.apple.application-icon.clock.base
+	call(0x1C80023B0)                   // compare:
+	emit(cbz64(pc(), 0, 0x1C2059F2C))   // equal: skip the second comparison
+	emit(0xAA1403E0)
+	emit(adrpAdd(pc(), 2, 0x1E8640E68)) // com.apple.application-icon.calendar.base
+	call(0x1C80023B0)
+	emit(0xF100001F, 0x1A9F07F5) // cmp x0, #0; cset w21, ne
+	emit(branch(pc(), 0x1C2059F44))
 	return w
 }
 
@@ -367,8 +413,9 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // host. XPACD becomes a NOP too: the data pointers it strips were never signed (a canonical
 // user address has nothing where the signature would be), and dyld4 strips one in each
 // step of its loader lists (AuthenticatedValue). PACGA (a keyed hash: there is no plain
-// form), LDRAA whose offset no LDR takes and FJCVTZS are left; so is code outside the
-// cache (dyld itself, the programs).
+// form, and the key is ikernel's, drawn at each boot: ikernel rewrites a PACGA that traps
+// to a branch into a stub of its own, docs/pacga.md), LDRAA whose offset no LDR takes and
+// FJCVTZS are left; so is code outside the cache (dyld itself, the programs).
 // Two more are rewritten only for a host without PAuth (Options.NoPauth), where each is a
 // trap and ikernel does in software exactly what the plain form does; a host with PAuth
 // runs them as they are. XPACI becomes a NOP: the compiler strips a code pointer to check
@@ -1193,7 +1240,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot
+	phoneCachePatchVersion = "phone-8\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases
 )
 
 func refreshCachePatches(root string) error {
@@ -1341,7 +1388,7 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const macCachePatchVersion = "mac-3\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false)
+const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {

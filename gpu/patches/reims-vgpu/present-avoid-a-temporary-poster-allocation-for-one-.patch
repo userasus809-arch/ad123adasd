@@ -12,7 +12,7 @@ Signed-off-by: khang <pk.duykhang@gmail.com>
  1 file changed, 44 insertions(+), 20 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
-index 3f4a254ff5ed17d87878252ca36a5cc56a11b857..054ef03589167f7d7ad0d08a9f7afd764dc380be 100644
+index 9f6093c0e81e90fd0a16458c3511f0c9e3383b48..714a6ed37ca341a4c9824c03d88552f1a7a53c45 100644
 --- a/crates/reims-vgpu/src/graphics/present.rs
 +++ b/crates/reims-vgpu/src/graphics/present.rs
 @@ -479,37 +479,50 @@ impl<P: Platform> PresentQueue<P> {
@@ -85,7 +85,7 @@ index 3f4a254ff5ed17d87878252ca36a5cc56a11b857..054ef03589167f7d7ad0d08a9f7afd76
      /// The poster onto queue `queue`'s completion ring, while the host holds the queue: where a
      /// shared event's other holders' values go for the process that named it its listen queue
      /// (`decode::shares`).
-@@ -1386,7 +1399,7 @@ mod tests {
+@@ -1417,7 +1430,7 @@ mod tests {
  
      use super::{
          Answer, Cut, Drawing, FillSeen, Handled, LATE_LEAST, LastWriter, Late, LetGo,
@@ -93,8 +93,8 @@ index 3f4a254ff5ed17d87878252ca36a5cc56a11b857..054ef03589167f7d7ad0d08a9f7afd76
 +        PresentAnswers, PresentQueue, Ran, TIMING, Taken, handled, with_handled,
      };
  
-     /// An answer that records the refresh it was given at.
-@@ -1414,6 +1427,17 @@ mod tests {
+     /// The device's grid's period, a refresh's length.
+@@ -1472,6 +1485,17 @@ mod tests {
          Hidden,
      }
  

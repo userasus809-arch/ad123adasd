@@ -27,12 +27,16 @@
 #include <cstring>
 #include <initializer_list>
 #include <linux/futex.h>
+#include <new>
 
+#include "avc.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "ipc.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
@@ -121,11 +125,10 @@ struct Retired {
 constexpr int kMaxRetired = 256;
 Retired g_retired[kMaxRetired];
 int g_nretired = 0;
-std::atomic<int> g_retired_lock{0};
+Lock g_retired_lock;
 
 struct RetiredHold {
-  RetiredHold() { while (g_retired_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
-  ~RetiredHold() { g_retired_lock.store(0, std::memory_order_release); }
+  Hold h{g_retired_lock};
 };
 
 bool thread_gone(int32_t tid) { return syscall(SYS_tgkill, getpid(), tid, 0) != 0 && errno == ESRCH; }
@@ -161,11 +164,25 @@ void live_remove(ThreadHost* th) {
   }
 }
 
+bool live_has(const ThreadHost* th) {
+  for (auto& slot : g_live)
+    if (slot.load(std::memory_order_acquire) == th) return true;
+  return false;
+}
+
 ThreadHost* live_find(uint32_t port) {
   if (!port) return nullptr;
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
+  }
+  // task_threads can hand out another name for a thread whose own name was dropped: it
+  // names the same port, whose stable key the thread keeps.
+  uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return nullptr;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (th && __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE) == key) return th;
   }
   return nullptr;
 }
@@ -573,24 +590,35 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   ThreadHost* th = live_find(port);
   if (!th) return 4;
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
+  constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
   if (flavor == 17 ? *count < kNeonWords
-                   : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
+      : flavor == 7 ? *count < kExcWords
+                    : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
+  if (flavor == 7) {
+    memset(out, 0, kExcWords * sizeof(uint32_t));
+    *count = kExcWords;
+    return 0;
+  }
   ucontext_t* uc = nullptr;
+  bool temp_suspended = false;
   if (th == g_tls_th) {
     uc = th->in_call;
   } else {
     if (load(&th->suspend_count) <= 0) {
-      logf("ikernel: thread_get_state of thread %d, which is not suspended", th->host_tid);
-      return 5;
+      if (thread_suspend_port(port) != 0) return 5;
+      temp_suspended = true;
     }
     uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
   }
-  if (!uc) return 5;
+  if (!uc) {
+    if (temp_suspended) thread_resume_port(port);
+    return 5;
+  }
   auto& m = uc->uc_mcontext;
   if (flavor == 17) {  // ARM_NEON_STATE64: v0..v31, fpsr, fpcr, two zero pad words
     fpsimd_context* fp = find_fpsimd(m);
@@ -601,12 +629,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       out[128] = th->fast_fpsr;
       out[129] = th->fast_fpcr;
     } else if (!fp) {
+      if (temp_suspended) thread_resume_port(port);
       return 5;
     } else {
       memcpy(out, fp->vregs, sizeof fp->vregs);
       out[128] = fp->fpsr;
       out[129] = fp->fpcr;
     }
+    if (temp_suspended) thread_resume_port(port);
     out[130] = out[131] = 0;
     *count = 132;
     return 0;
@@ -620,6 +650,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   st[32] = m.pc;
   uint32_t tail[2] = {static_cast<uint32_t>(m.pstate), 1};
   memcpy(&st[33], tail, 8);
+  if (temp_suspended) thread_resume_port(port);
   if (head) {
     out[0] = 6;  // ARM_THREAD_STATE64
     out[1] = kWords;
@@ -700,7 +731,13 @@ void read_proc_thread_comm(int32_t host_tid, char out[64]) {
   while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
 }
 
+uint64_t g_dispatchqueue_offset = 0;
+
 }  // namespace
+
+void set_dispatchqueue_offset(uint64_t off) {
+  __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
+}
 
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
@@ -719,7 +756,9 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     constexpr uint32_t kWords = 6;
     if (*count < kWords) return 4;
     if (!self && thread_gone(host_tid)) return 4;
-    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, 0};
+    const uint64_t dq_off = __atomic_load_n(&g_dispatchqueue_offset, __ATOMIC_RELAXED);
+    const uint64_t dq = (tsd && dq_off && tsd <= UINT64_MAX - dq_off) ? (tsd + dq_off) : 0;
+    uint64_t v[3] = {static_cast<uint64_t>(host_tid), tsd, dq};
     memcpy(out, v, sizeof v);
     // XNU's THREAD_IDENTIFIER_INFO does not overwrite *thread_info_outCnt on return.
     return 0;
@@ -733,6 +772,15 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     memcpy(out, info, sizeof info);
     *count = 5;
     return 0;
+  }
+
+  if (flavor == 11 || flavor == 12) {
+    // POLICY_RR_INFO (11, 5 words), POLICY_FIFO_INFO (12, 4 words):
+    // XNU osfmk/kern/thread.c validates the output count and rejects RR/FIFO queries
+    // on timeshare threads with KERN_INVALID_POLICY (28).
+    const uint32_t pwords = flavor == 12 ? 4u : 5u;
+    if (*count < pwords || (!self && thread_gone(host_tid))) return 4;
+    return 28;  // KERN_INVALID_POLICY
   }
 
   if (flavor != 3 && flavor != 5) {
@@ -829,10 +877,33 @@ void thread_retire() {
 void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
-  g_retired_lock.store(0);
+  new (&g_retired_lock) Lock();
   // The threads of the parent but this one are not here.
   for (auto& slot : g_live)
     if (slot.load() != g_tls_th) slot.store(nullptr);
+}
+
+bool thread_registered(const ThreadHost* th) { return live_has(th); }
+
+uint32_t live_threads(LiveThread* out, uint32_t max) {
+  // Held while the blocks are read: a thread that ends meanwhile keeps its block (it is
+  // neither unmapped nor given to a new thread) until this is let go.
+  RetiredHold h;
+  uint32_t n = 0;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th || n >= max) continue;
+    uint32_t port = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+    if (!port) continue;
+    // A thread that never asked for its own port (thread_self_trap) has no key yet.
+    uint64_t key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (!key) {
+      key = ipc::kobject_key(port, mig::Kobj::kThread);
+      if (key) __atomic_store_n(&th->thread_port_key, key, __ATOMIC_RELEASE);
+    }
+    if (key) out[n++] = {port, key};
+  }
+  return n;
 }
 
 ThreadHost* thread_prepare() {
@@ -1005,6 +1076,13 @@ struct Probe {
 };
 Probe g_probes[64];
 int g_nprobes = 0;
+bool g_decoder_registration = false;
+// A second thread may already have fetched a breakpoint while the first
+// restores it. Never block in a signal handler (SA_NODEFER permits nesting).
+std::atomic_flag g_probe_busy = ATOMIC_FLAG_INIT;
+struct ReleaseProbe {
+  ~ReleaseProbe() { g_probe_busy.clear(std::memory_order_release); }
+};
 constexpr uint32_t kProbeBrk = 0xD420FA00, kRearmBrk = 0xD420FA20;  // brk #0x7d0 / #0x7d1
 
 bool poke(uint64_t addr, uint32_t insn) { return vm::write_code(addr, &insn, 4); }
@@ -1019,14 +1097,53 @@ bool is_branch(uint32_t i) {
 
 bool probe_hit(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
-  for (int k = 0; k < g_nprobes; ++k) {
+  // The configured addresses are immutable while guest threads run. Don't
+  // turn an unrelated breakpoint into a retry if the probe happens to be busy.
+  int i = 0;
+  while (i < g_nprobes && m.pc != g_probes[i].addr && m.pc != g_probes[i].addr + 4) ++i;
+  if (i == g_nprobes) return false;
+
+  // VTRegisterVideoDecoderWithInfo(codec, info, factory) on iPhone, or the first
+  // VTDecompressionSessionCreateWithOptions entry on macOS. Two threads can trap
+  // before either restores the instruction. Update each saved context before
+  // retrying, even if the other thread owns the patching step.
+  bool redirect_mac_create = false;
+  if (g_decoder_registration) {
+    if (avc::active.create_session && m.pc == avc::active.create_session) {
+      redirect_mac_create = true;
+    } else if (!avc::active.create_session && m.pc == avc::active.registration) {
+      if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::active.factory) {
+        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
+        if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
+      } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 &&
+                 m.regs[2] == avc::active.hevc_factory) {
+        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
+        if (!(avc::registered.fetch_or(avc::kHevc) & avc::kHevc)) logf("ikernel: registered Android HEVC decoder");
+      }
+    }
+  }
+  if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
+    if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+    return true;
+  }
+  ReleaseProbe release;
+  for (int k = i; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     if (m.pc == p.addr && p.armed) {
-      logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
-           (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
-           (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
-           (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
-           (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      if (g_decoder_registration) {
+        if (redirect_mac_create) {
+          p.hits_left = 1;
+          logf("ikernel: registering Android video decoder in %s", g_exe_path);
+        } else if (avc::registered == avc::requested) {
+          p.hits_left = 1;
+        }
+      } else {
+        logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
+             (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
+             (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
+             (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
+             (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      }
       if (p.reg >= 0) {
         uint64_t a = m.regs[p.reg] + p.off, v = 0, v2 = 0;
         if (vm::range_in_guest(a, 8)) memcpy(&v, reinterpret_cast<void*>(a), 8);
@@ -1035,23 +1152,157 @@ bool probe_hit(ucontext_t* uc) {
         logf("  [x%d+%#llx] = %#llx%s%#llx", p.reg, (unsigned long long)p.off, (unsigned long long)v,
              p.off2 != INT64_MIN ? " -> " : " ", (unsigned long long)v2);
       }
-      poke(p.addr, p.orig);
+      if (!poke(p.addr, p.orig)) return false;
       p.armed = false;
       if (--p.hits_left > 0 && !is_branch(p.orig)) {
         memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
         p.rearm_armed = poke(p.addr + 4, kRearmBrk);
       }
+      if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
       return true;
     }
     if (m.pc == p.addr + 4 && p.rearm_armed) {
-      poke(p.addr + 4, p.next_orig);
+      if (!poke(p.addr + 4, p.next_orig)) return false;
       p.rearm_armed = false;
       p.armed = poke(p.addr, kProbeBrk);
       return true;
     }
+    // A stale trap may resume only at an instruction we actually restored.
+    if (m.pc == p.addr || m.pc == p.addr + 4) {
+      uint32_t saved = m.pc == p.addr ? p.orig : p.next_orig;
+      uint32_t now;
+      if (saved && (saved & 0xffe0001f) != 0xd4200000 && vm::range_in_guest(m.pc, 4)) {
+        memcpy(&now, reinterpret_cast<void*>(m.pc), 4);
+        if (now == saved) return true;
+      }
+    }
   }
   return false;
 }
+
+namespace {
+
+bool parse_maps_range(const char* line, uint64_t* lo_out, uint64_t* hi_out) {
+  auto parse_hex = [](const char*& p, uint64_t* out) -> bool {
+    uint64_t v = 0;
+    bool any = false;
+    while (*p) {
+      char c = *p;
+      uint64_t d = 0;
+      if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+      else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + c - 'a');
+      else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + c - 'A');
+      else break;
+      v = (v << 4) | d;
+      any = true;
+      ++p;
+    }
+    *out = v;
+    return any;
+  };
+  const char* p = line;
+  if (!parse_hex(p, lo_out) || *p != '-') return false;
+  ++p;
+  return parse_hex(p, hi_out) && (*p == ' ' || *p == '\t');
+}
+
+bool is_tweak_dylib_path(const char* path, const char** base_out) {
+  if (!path) return false;
+  if (strstr(path, "/MobileSubstrate/DynamicLibraries/") == nullptr &&
+      strstr(path, "/TweakInject/") == nullptr) {
+    return false;
+  }
+  size_t len = strlen(path);
+  if (len <= 6 || strcmp(path + len - 6, ".dylib") != 0) return false;
+  const char* base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  static const char* const kInfra[] = {
+      "TweakInject.dylib",    "libinjector.dylib",      "libellekit.dylib",
+      "libsubstrate.dylib",   "CydiaSubstrate.dylib",   "MobileSafety.dylib",
+      "libhooker.dylib",      "libsubstitute.dylib",    "Substitute.dylib",
+      "SubstrateLoader.dylib","SubstrateInserter.dylib","libobjc-trampolines.dylib",
+      "libSandy.dylib",       "libSandySupport.dylib",
+  };
+  for (const char* inf : kInfra)
+    if (strcmp(base, inf) == 0) return false;
+  *base_out = base;
+  return true;
+}
+
+void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
+  if (!proc::tweak_injected(proc::self_pid())) return;
+  uint64_t addrs[66];
+  int naddrs = 0;
+  addrs[naddrs++] = pc & 0x0000007FFFFFFFFFull;
+  addrs[naddrs++] = lr & 0x0000007FFFFFFFFFull;
+  for (int i = 0; i < 64 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t pair[2] = {};
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    addrs[naddrs++] = pair[1] & 0x0000007FFFFFFFFFull;
+    if (pair[0] <= fp) break;
+    fp = pair[0];
+  }
+
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+
+  int best_idx = 9999;
+  char best_name[128] = {};
+  char loaded[240] = {};
+  size_t loaded_len = 0;
+
+  char buf[1024];
+  char line[512];
+  size_t linelen = 0;
+  auto process_line = [&]() {
+    line[linelen] = 0;
+    uint64_t lo = 0, hi = 0;
+    if (!parse_maps_range(line, &lo, &hi)) return;
+    const char* p = strchr(line, '/');
+    if (!p) return;
+    const char* base = nullptr;
+    if (!is_tweak_dylib_path(p, &base)) return;
+    for (int i = 0; i < naddrs; ++i) {
+      if (addrs[i] >= lo && addrs[i] < hi && i < best_idx) {
+        best_idx = i;
+        snprintf(best_name, sizeof best_name, "%s", base);
+        break;
+      }
+    }
+    if (strstr(loaded, base) == nullptr && loaded_len + strlen(base) + 3 < sizeof loaded) {
+      if (loaded_len > 0) {
+        loaded[loaded_len++] = ',';
+        loaded[loaded_len++] = ' ';
+      }
+      size_t bl = strlen(base);
+      memcpy(loaded + loaded_len, base, bl);
+      loaded_len += bl;
+      loaded[loaded_len] = 0;
+    }
+  };
+  for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) {
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == '\n') {
+        process_line();
+        linelen = 0;
+      } else if (linelen + 1 < sizeof line) {
+        line[linelen++] = buf[i];
+      }
+    }
+  }
+  if (linelen > 0) process_line();
+  close(fd);
+
+  if (best_name[0]) {
+    logf("ikernel: crash backtrace matched tweak %s (frame %d)", best_name, best_idx);
+    proc::note_tweak_culprit(best_name, true);
+  } else if (loaded[0]) {
+    logf("ikernel: crash with loaded tweaks: %s", loaded);
+    proc::note_tweak_culprit(loaded, false);
+  }
+}
+
+}  // namespace
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
@@ -1065,6 +1316,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
 }
 
@@ -1149,6 +1401,59 @@ extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_leave(th, uc);
 }
 
+bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
+  if (!uc || !tsd || uc->uc_mcontext.regs[18] != 0 || faddr >= 0x1000) return false;
+  const uint64_t pc = uc->uc_mcontext.pc;
+  if ((pc & 3) || !vm::range_in_guest(pc, 4)) return false;
+  uint32_t insn = 0;
+  memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+  const bool is_mem = (insn & 0x0a000000u) == 0x08000000u ||
+                      (insn & 0x3b000000u) == 0x39000000u ||
+                      (insn & 0x3a000000u) == 0x28000000u;
+  if (!is_mem) return false;
+  const uint32_t rn = (insn >> 5) & 31;
+  if (rn >= 31) return false;
+  if (rn == 18) {
+    uc->uc_mcontext.regs[18] = tsd;
+    return true;
+  }
+  uint32_t cur_reg = rn;
+  uint64_t expected_val = 0;
+  bool masked_low3 = false;
+  for (uint32_t k = 1; k <= 6; ++k) {
+    if (pc < vm::kGuestLo + 4ull * k || !vm::range_in_guest(pc - 4ull * k, 4)) break;
+    uint32_t prev = 0;
+    memcpy(&prev, reinterpret_cast<void*>(pc - 4ull * k), 4);
+    if ((prev & 0x7c000000u) == 0x14000000u || (prev & 0xfe000000u) == 0x54000000u ||
+        (prev & 0x7e000000u) == 0x34000000u || (prev & 0x7e000000u) == 0x36000000u ||
+        (prev & 0xfe1ffc1fu) == 0xd61f0000u) {
+      break;
+    }
+    if (prev == (0xAA1203E0u | cur_reg)) {  // mov x<cur_reg>, x18 (rewritten mrs tpidrro_el0)
+      if (uc->uc_mcontext.regs[rn] != expected_val) return false;
+      uc->uc_mcontext.regs[18] = tsd;
+      uc->uc_mcontext.regs[rn] = (masked_low3 ? (tsd & ~7ull) : tsd) + expected_val;
+      return true;
+    }
+    if ((prev & 0xFFFFFC00u) == 0x927DF000u && (prev & 31) == cur_reg) {  // and xD, xS, #-8
+      if (expected_val != 0) break;
+      masked_low3 = true;
+      cur_reg = (prev >> 5) & 31;
+      if (cur_reg >= 31) break;
+      continue;
+    }
+    if ((prev & 0xFF800000u) == 0x91000000u && (prev & 31) == cur_reg) {  // add xD, xS, #imm12
+      uint32_t sh = ((prev >> 22) & 1) ? 12u : 0u;
+      expected_val += static_cast<uint64_t>((prev >> 10) & 0xfffu) << sh;
+      cur_reg = (prev >> 5) & 31;
+      if (cur_reg >= 31) break;
+      continue;
+    }
+    if ((prev & 31) == cur_reg) break;
+  }
+  return false;
+}
+
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   auto* uc = static_cast<ucontext_t*>(ctx);
   uint64_t pc = uc->uc_mcontext.pc;
@@ -1201,13 +1506,18 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     else __atomic_fetch_or(&g_pending_guest_sigs, bit, __ATOMIC_RELEASE);
     return;
   }
-  // A write into memory that is being made shareable: it waited, and goes again.
-  if (sig == SIGSEGV && vm::write_held(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
-  if (sig == SIGSEGV && memobj::on_remote_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
-  // A write into a write-protected CoW snapshot range: restore writability and retry.
-  if (sig == SIGSEGV &&
-      memobj::handle_write_fault(sig, si->si_code, pc, reinterpret_cast<uint64_t>(si->si_addr))) return;
+  if (sig == SIGSEGV) {
+    // Preserve host errno if a synchronous fault happens inside a kernel syscall helper.
+    const int saved_errno = errno;
+    const uint64_t faddr = reinterpret_cast<uint64_t>(si->si_addr);
+    // A write into memory that is being made shareable: it waited, and goes again.
+    // Lazily realize a cross-task mach_vm_map / mach_vm_remap published into this task.
+    // A write into a write-protected CoW snapshot range: restore writability and retry.
+    const bool handled = vm::write_held(faddr) || memobj::on_remote_fault(faddr) ||
+                         memobj::handle_write_fault(sig, si->si_code, pc, faddr);
+    errno = saved_errno;
+    if (handled) return;
+  }
   // A fault accessing a guest word in store32 or cas32 returns -1.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
@@ -1270,6 +1580,19 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (probe_hit(uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;
+    case SIGSEGV: {
+      // Guest coroutines / fibers (e.g. boost::context / libco) may zero x18 on context switch
+      // since Apple ARM64 uses hardware TPIDRRO_EL0 instead of x18. Heal x18 and the base
+      // register only when the faulting load/store provably derives from a rewritten
+      // TPIDRRO_EL0 read (`mov xN, x18`).
+      ThreadHost* th = current_thread();
+      if (si->si_code == SEGV_MAPERR && th &&
+          try_heal_zero_x18_tsd_fault(uc, reinterpret_cast<uint64_t>(si->si_addr), th->tsd)) {
+        return;
+      }
+      crash_report(sig, si, uc, "fault");
+      break;
+    }
     default:
       crash_report(sig, si, uc, "fault");
       break;
@@ -1286,9 +1609,48 @@ std::atomic<uint32_t> g_probe_traps{0};
 uint32_t g_probe_after = 2000;  // --probe-after N: arm at the program's Nth trap
 extern int g_npokes;
 void probes_arm();
+static bool has_decoder_abi() {
+  uint64_t fingerprint = 14695981039346656037ull;
+  for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
+  for (const avc::Target& t : avc::kTargets) {
+    if (fingerprint != t.cache_fingerprint) continue;
+    if (t.mac ? (!avc::is_mac_service(g_exe_path) || !(avc::requested & avc::kAvc))
+              : strcmp(g_exe_path, avc::kService) != 0)
+      continue;
+    for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session}) {
+      if (!pc) continue;
+      if (pc == t.factory && !(avc::requested & avc::kAvc)) continue;
+      if (pc == t.hevc_factory && !(avc::requested & avc::kHevc)) continue;
+      memobj::Region r{};
+      constexpr int rx = PROT_READ | PROT_EXEC;
+      if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+    }
+    avc::active = t;
+    return true;
+  }
+  return false;
+}
+
 void probes_enable(bool on) {
+  if (g_decoder_registration) {
+    avc::registered = 0;
+    avc::mac_reg_state = 0;
+    avc::active = {};
+    g_decoder_registration = false;
+    g_nprobes = 0;
+  }
   g_probes_on = on;
   g_probe_traps = 0;  // counted from this program's start
+  // The optional decoder uses the existing process-local probe for registration
+  // only. An explicit debugger session takes precedence. Nothing is written to
+  // the firmware, and the probe retires before the first frame is decoded.
+  if (avc::requested && !probes_configured() && avc::is_service(g_exe_path) && has_decoder_abi()) {
+    g_decoder_registration = true;
+    g_probes_on = false;
+    probe_add(avc::active.create_session ? avc::active.create_session : avc::active.registration,
+              avc::active.create_session ? 1 : 32);
+    probes_arm();
+  }
 }
 bool probes_configured() { return g_nprobes > 0 || g_npokes > 0; }
 void probe_tick() {
@@ -1304,7 +1666,18 @@ void poke_add(uint64_t addr, uint32_t insn) {
   if (g_npokes < 16) g_pokes[g_npokes++] = {addr, insn};
 }
 
+// Do not copy a half-restored instruction or another thread's held flag into a child.
+void probes_before_fork() {
+  if (!g_nprobes && !g_npokes) return;
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+}
+void probes_after_fork() {
+  if (g_nprobes || g_npokes) g_probe_busy.clear(std::memory_order_release);
+}
+
 void probes_arm() {
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+  ReleaseProbe release;
   for (int k = 0; k < g_npokes; ++k)
     logf("ikernel: poke %#llx = %#x: %s", (unsigned long long)g_pokes[k].addr, g_pokes[k].insn,
          poke(g_pokes[k].addr, g_pokes[k].insn) ? "done" : "cannot write");
@@ -1312,7 +1685,8 @@ void probes_arm() {
     Probe& p = g_probes[k];
     memcpy(&p.orig, reinterpret_cast<void*>(p.addr), 4);
     p.armed = poke(p.addr, kProbeBrk);
-    logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
+    if (!g_decoder_registration)
+      logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
   }
 }
 
@@ -1606,6 +1980,7 @@ void guest_signals_on_fork(ThreadHost* th) {
 }
 
 void guest_signals_on_exec(ThreadHost* th) {
+  __atomic_store_n(&g_dispatchqueue_offset, 0, __ATOMIC_RELAXED);
   {
     SigActHold h;
     for (int dsig = 1; dsig <= 31; ++dsig) {

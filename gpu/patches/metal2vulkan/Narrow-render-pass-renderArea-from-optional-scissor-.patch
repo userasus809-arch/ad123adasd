@@ -35,10 +35,10 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  4 files changed, 362 insertions(+), 10 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index b80874237fb0599b03d4a652fb96065f7799c71a..3fe182ece233b4d69bf0eea6ef91209de412fc07 100644
+index b74e4961ad363d0eee85304666935c673c579542..867846e4888b617077b714ec0e4b13aa2142536a 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -476,6 +476,12 @@ pub struct RenderPassDescriptor {
+@@ -477,6 +477,12 @@ pub struct RenderPassDescriptor {
      /// device does not offer, or in a pass with a depth attachment. A draw whose fragment function interpolates at a sample in such a
      /// pass is not built either ([`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)).
      pub sample_positions: Vec<crate::SamplePosition>,
@@ -51,7 +51,7 @@ index b80874237fb0599b03d4a652fb96065f7799c71a..3fe182ece233b4d69bf0eea6ef91209d
  }
  
  impl RenderPassDescriptor {
-@@ -932,6 +938,10 @@ pub(crate) struct Pass {
+@@ -1020,6 +1026,10 @@ pub(crate) struct Pass {
      /// The Vulkan render area, where the load, store and resolve operations act: `area` rounded up
      /// to [`REACH`] pixels a side, cut to the smallest attachment's level.
      pub(crate) reach: [u32; 2],
@@ -62,7 +62,7 @@ index b80874237fb0599b03d4a652fb96065f7799c71a..3fe182ece233b4d69bf0eea6ef91209d
      /// Every attachment's samples, one bit: the pass refuses attachments of two counts.
      pub(crate) samples: vk::SampleCountFlags,
      /// The layers every attachment and resolve renders from its own slice:
-@@ -1061,12 +1071,16 @@ impl Pass {
+@@ -1152,12 +1162,16 @@ impl Pass {
              .collect();
          let depth = self.depth.as_ref().map(|t| t.info(resumed));
          let stencil = self.stencil.as_ref().map(|t| t.info(resumed));
@@ -84,7 +84,7 @@ index b80874237fb0599b03d4a652fb96065f7799c71a..3fe182ece233b4d69bf0eea6ef91209d
              .layer_count(self.layers)
              .color_attachments(&colors);
          if let Some(depth) = &depth {
-@@ -1450,6 +1464,7 @@ impl Pass {
+@@ -1591,6 +1605,7 @@ impl Pass {
              stencil,
              area: [u32::MAX; 2],
              reach: [u32::MAX; 2],
@@ -92,7 +92,7 @@ index b80874237fb0599b03d4a652fb96065f7799c71a..3fe182ece233b4d69bf0eea6ef91209d
              samples: vk::SampleCountFlags::empty(),
              layers,
              resolving: any_resolve,
-@@ -1527,6 +1542,71 @@ impl Pass {
+@@ -1670,6 +1685,71 @@ impl Pass {
              pass.area[axis] = area;
              pass.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
          }
@@ -164,7 +164,7 @@ index b80874237fb0599b03d4a652fb96065f7799c71a..3fe182ece233b4d69bf0eea6ef91209d
          pass.positions = crate::positions::check(
              core.sample_locations.as_ref(),
              &d.sample_positions,
-@@ -1763,6 +1843,49 @@ pub(crate) fn rendered_in(home: vk::ImageLayout) -> vk::ImageLayout {
+@@ -1957,6 +2037,49 @@ pub(crate) fn rendered_in(home: vk::ImageLayout) -> vk::ImageLayout {
      }
  }
  
@@ -215,10 +215,10 @@ index b80874237fb0599b03d4a652fb96065f7799c71a..3fe182ece233b4d69bf0eea6ef91209d
  /// clear value and its resolve.
  ///
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index e8865cd1fda672571cde61b1fcc39d2d1a19e708..573e0122fabe4c61151980342306e88a2934dd31 100644
+index fd49a01c7aec6467f9582852982955e416c279e4..b413408fd48ee7c31fd9f033fcbb192eead77dc2 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -360,11 +360,14 @@ impl Shape {
+@@ -377,12 +377,15 @@ impl Shape {
          // uses framebuffer-space stages by region.
          let pass = unsafe { core.device.create_render_pass2(&info, None) }
              .map_err(Error::vulkan("vkCreateRenderPass2"))?;
@@ -228,20 +228,21 @@ index e8865cd1fda672571cde61b1fcc39d2d1a19e708..573e0122fabe4c61151980342306e88a
          Ok(Arc::new(Object {
              core: Arc::clone(core),
              pass,
+             ordered,
              subpass: active,
 +            granularity,
          }))
      }
  }
-@@ -376,6 +379,7 @@ pub(crate) struct Object {
-     core: Arc<Core>,
-     pass: vk::RenderPass,
+@@ -399,6 +402,7 @@ pub(crate) struct Object {
+     /// (`RenderCompiled::create`), and one that reads none takes none.
+     pub(crate) ordered: bool,
      subpass: u32,
 +    granularity: vk::Extent2D,
  }
  
  impl Object {
-@@ -705,14 +709,11 @@ impl Begun {
+@@ -847,14 +851,11 @@ impl Begun {
          contents: vk::SubpassContents,
      ) {
          let held = &self.held;
@@ -259,23 +260,23 @@ index e8865cd1fda672571cde61b1fcc39d2d1a19e708..573e0122fabe4c61151980342306e88a
          let contents = vk::SubpassBeginInfo::default().contents(contents);
          // SAFETY: as the caller states; the framebuffer was made with a render pass object
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index dd7faedf2c7e7d0c322ed31be0e38ead87e05473..4bd7f780993591b015eb0a4e996e7968fbd17111 100644
+index aaa62a54c607552ed492fbb818a97fd55597f8c3..3ea225f2fe41e95a344859ee658181adf9234ead 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -619,6 +619,8 @@ labels! {
+@@ -648,6 +648,8 @@ labels! {
      LaterCellsLines = "later_cells_lines",
      LaterCellsPoints = "later_cells_points",
      Layered = "layered",
 +    RenderAreaHintDepthStencil = "render_area_hint_depth_stencil",
 +    RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
      Layouts = "layouts",
+     LineFirstDraw = "line_first_draw",
      LineWidth = "line_width",
-     LinearPitch = "linear_pitch",
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 735dd4316bf9bc5e731d5707309b68d0f3682327..1dc7786e20b40f0a8952404aa7896b125c53c9e0 100644
+index b0fee6ff38036a82a9eb2efcae6c673d15468f6f..e04c1665906b03de8d12ec5167df459252ba7660 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -2304,4 +2304,230 @@ mod on_device {
+@@ -2447,4 +2447,230 @@ mod on_device {
              (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
          });
      }

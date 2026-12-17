@@ -12,18 +12,24 @@ iDroid: #148
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 1 +
- 1 file changed, 1 insertion(+)
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 43791541588e4808cc7fb0942771ca7ff4fde4e6..e8527d4255754c04a9851f7b389232973e5dafde 100644
+index 2eff85231523352dc5b27b18c52b78ae9ca76890..6ef77c3d3d94510c9874fded7dc51688bb66582e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -1493,6 +1493,7 @@ pub enum Unopened {
+@@ -2461,6 +2461,13 @@ pub enum Unopened {
  impl Unopened {
      /// Counts the refusal at `sel` ([`super::unbuilt::rt_refused_create`]); its kind.
      pub fn refuse(&self, sel: &'static str) -> RtRefusal {
-+        eprintln!("reims-vgpu: {}", match self { Unopened::Rt(error) => error as &dyn std::fmt::Display, Unopened::NoDevice(why) => why });
++        eprintln!(
++            "reims-vgpu: {}",
++            match self {
++                Unopened::Rt(error) => error as &dyn std::fmt::Display,
++                Unopened::NoDevice(why) => why,
++            }
++        );
          match self {
              Unopened::Rt(error) => rt_refused_create(sel, error),
              Unopened::NoDevice(why) => {

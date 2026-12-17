@@ -15,10 +15,10 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  1 file changed, 8 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 1e3a14ea42725d609aba9d6e0a0c11fba352d35c..9a2377d6284af41e1745e354d7b34cae74d3b351 100644
+index 33946da85ed8ce26f6e9961b24866d0043062eb1..1d9357c512dd98dce5564751f56cdf49a1031eaf 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1279,6 +1279,14 @@ impl Pass {
+@@ -1415,6 +1415,14 @@ impl Pass {
                              .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
                      },
                  },

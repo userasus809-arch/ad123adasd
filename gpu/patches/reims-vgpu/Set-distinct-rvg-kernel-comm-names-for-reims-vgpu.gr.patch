@@ -13,9 +13,9 @@ Signed-off-by: citrine <111177829+ci-r@users.noreply.github.com>
 ---
  .../src/os/linux/thread_times.rs              | 25 ++++++++++++++++++-
  crates/reims-vgpu/src/graphics/decode/mod.rs  |  1 +
- crates/reims-vgpu/src/pool/private_blocks.rs  |  5 +++-
- crates/reims-vgpu/src/pool/takes.rs           | 15 ++++++++---
- 4 files changed, 41 insertions(+), 5 deletions(-)
+ crates/reims-vgpu/src/pool/private_blocks.rs  |  1 +
+ crates/reims-vgpu/src/pool/takes.rs           |  7 +++++-
+ 4 files changed, 32 insertions(+), 2 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs b/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
 index 8886e0c817516ce438843766e98f3595641787fd..732ef61ddc0a91e007aba30c9a491e0486139b20 100644
@@ -57,10 +57,10 @@ index 8886e0c817516ce438843766e98f3595641787fd..732ef61ddc0a91e007aba30c9a491e04
      }
      let mut end = name.len().min(NAME_BYTES);
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 1ab515644b60c7838a7f5154c589490a56a33f3c..022e3816bfc875274bc4ad0eabf7639922a982ef 100644
+index 666977b6c7ab964042011fdad981e1a93255c218..9b849975334f3bf7476a7bf2a8ecd76fbae19981 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -2074,6 +2074,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2192,6 +2192,7 @@ impl<P: Platform> GraphicsDecoder<P> {
              std::thread::Builder::new()
                  .name(VIEWS_AGE_THREAD.into())
                  .spawn(move || {
@@ -69,50 +69,38 @@ index 1ab515644b60c7838a7f5154c589490a56a33f3c..022e3816bfc875274bc4ad0eabf76399
                          let shared = shared.upgrade()?;
                          let views = &shared.surface_views;
 diff --git a/crates/reims-vgpu/src/pool/private_blocks.rs b/crates/reims-vgpu/src/pool/private_blocks.rs
-index 8580fc6b3da4e2e34ea78c28c13d612ba56f48d2..1c2a411c355c7766a89190b6c59dbc580cd4f38a 100644
+index 437662c56fce6bf0d609335e621d55d5eaaafbaa..980a08a110b3af0b0512ae7fe9f8feb465011db3 100644
 --- a/crates/reims-vgpu/src/pool/private_blocks.rs
 +++ b/crates/reims-vgpu/src/pool/private_blocks.rs
-@@ -353,7 +353,10 @@ impl PrivateBlocks {
-         drop(st);
+@@ -354,6 +354,7 @@ impl PrivateBlocks {
          let spawned = std::thread::Builder::new()
              .name("reims-vgpu.graphics-private-take".into())
--            .spawn(move || hold.run(context));
-+            .spawn(move || {
+             .spawn(move || {
 +                reims_vgpu_vulkan::pacing::name_this_thread();
-+                hold.run(context)
-+            });
-         if spawned.is_err() {
-             // The hold went with the thread's closure.
-             log::warn!("private blocks: no thread for context {context}'s takes: they are refused");
+                 // Off the guest's wake path, maybe started from a thread on it.
+                 reims_vgpu_vulkan::os::keep_kernel_slice();
+                 hold.run(context);
 diff --git a/crates/reims-vgpu/src/pool/takes.rs b/crates/reims-vgpu/src/pool/takes.rs
-index 1c9ea6db4f9d47e151454c128caf41ea5254c383..a5ec9b674382131d23692dc53d41d3d0acecb7e4 100644
+index 0b06eaa077cd6d87436a446042cc9367fd63c05f..1e41cb3ac974c826765693fc97b28895eb702107 100644
 --- a/crates/reims-vgpu/src/pool/takes.rs
 +++ b/crates/reims-vgpu/src/pool/takes.rs
-@@ -547,7 +547,10 @@ impl PoolLedger {
-         let hold = ThreadHold::of(&self.shared);
+@@ -578,6 +578,7 @@ impl PoolLedger {
          let spawned = std::thread::Builder::new()
              .name("reims-vgpu.graphics-pool-take".into())
--            .spawn(move || hold.work(context));
-+            .spawn(move || {
+             .spawn(move || {
 +                reims_vgpu_vulkan::pacing::name_this_thread();
-+                hold.work(context)
-+            });
-         if spawned.is_err() {
-             log::warn!("pool: no thread for context {context}'s takes: they are refused");
-             let mut st = self.shared.state.lock();
-@@ -1402,7 +1405,10 @@ pub(super) fn spawn_zeroer(shared: &Arc<Shared>) {
-     let hold = ThreadHold::of(shared);
+                 // Off the guest's wake path, maybe started from a thread on it.
+                 reims_vgpu_vulkan::os::keep_kernel_slice();
+                 hold.work(context);
+@@ -1472,6 +1473,7 @@ pub(super) fn spawn_zeroer(shared: &Arc<Shared>) {
      let spawned = std::thread::Builder::new()
          .name("reims-vgpu.graphics-pool-zero".into())
--        .spawn(move || hold.zero());
-+        .spawn(move || {
+         .spawn(move || {
 +            reims_vgpu_vulkan::pacing::name_this_thread();
-+            hold.zero()
-+        });
-     if spawned.is_err() {
-         log::warn!("pool: no thread to zero the pool ahead of its takes: the takes zero it");
-         let mut st = shared.state.lock();
-@@ -1470,7 +1476,10 @@ pub(super) unsafe fn write_zeros(host: NonNull<u8>, zero: &[Range<u64>]) -> usiz
+             // Off the guest's wake path, maybe started from a thread on it.
+             reims_vgpu_vulkan::os::keep_kernel_slice();
+             hold.zero();
+@@ -1543,7 +1545,10 @@ pub(super) unsafe fn write_zeros(host: NonNull<u8>, zero: &[Range<u64>]) -> usiz
          while made < hands {
              let spawned = std::thread::Builder::new()
                  .name("reims-vgpu.graphics-pool-zero-hand".into())

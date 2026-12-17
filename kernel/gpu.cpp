@@ -370,7 +370,8 @@ void give_connection(int fd, uint32_t generation, bool good) {
     g_busy.pop_back();
   }
   // One of a client that has ended since, or that failed, is not used again. A failed one
-  // ends the client at the host, as any of its connections' ends does.
+  // ends the client at the host, as any of its connections' ends does, so live attached sockets
+  // stay pooled in g_idle rather than closing overflow ones.
   if (good && generation == g_generation) g_idle.push_back(fd);
   else ::close(fd);
 }
@@ -418,9 +419,13 @@ void close_plain() {
   g_plain.clear();
 }
 
+// Each idle clientless socket holds a gpu-client-* thread in gpu-host, so keep at most one warm
+// socket per guest process and close burst overflow sockets on return.
+constexpr size_t kMaxIdlePlain = 1;
+
 void give_plain(int fd, bool good) {
   std::lock_guard<std::mutex> hold(g_plain_lock);
-  if (good && fd >= fileport::kPrivate && g_plain.size() < 4) {
+  if (good && fd >= fileport::kPrivate && g_plain.size() < kMaxIdlePlain) {
     g_plain.push_back(fd);
     return;
   }
@@ -934,6 +939,22 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 }
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
+
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value) {
+  uint64_t out = 0;
+  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
+                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
+  // A lost reply may follow a completed present. Do not replay it.
+  if (result != 0 || !out) {
+    // Recheck the producer before the panel reads the surface.
+    event_wait(wait_name, wait_value, timeout_ms);
+    return gpulink::SwapResult::Panel;
+  }
+  return static_cast<gpulink::SwapResult>(out);
+}
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;

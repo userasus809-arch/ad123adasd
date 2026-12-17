@@ -27,18 +27,18 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  crates/metal2vulkan-runtime/src/pass_trace.rs |   7 +
  crates/metal2vulkan-runtime/src/record.rs     |  54 +++++--
  .../src/render_encoder.rs                     | 118 ++++++++++++--
- .../metal2vulkan-runtime/src/render_pass.rs   | 144 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/render_pass.rs   | 148 +++++++++++++++++-
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  .../src/tests/memoryless.rs                   | 101 ++++++++++++
  .../src/tests/render_pass.rs                  |  19 +++
  crates/metal2vulkan-runtime/src/texture.rs    |   8 +-
- 11 files changed, 503 insertions(+), 63 deletions(-)
+ 11 files changed, 505 insertions(+), 65 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 328942bdf6ab1ec6ac5d221a30036c9cfcf1b19f..ac45ee02f839c646ae2ccc8dbea8481a4fe514db 100644
+index 300e012991834d4a5bdc1124e0061f2f566dd5c4..230373fce8056dcf9fac9834cf2f33aa81a51de6 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -2718,14 +2718,14 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+@@ -2988,14 +2988,14 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
    Metal's on an Apple GPU holds none: Metal keeps its contents in tile memory for its render
    pass. No device the tests run on offers a lazily allocated memory type (lavapipe, the RX 550,
    the RX 7900 XTX, the Radeon 780M, the Iris Xe and the RTX 3090), and the runtime ends and
@@ -56,7 +56,7 @@ index 328942bdf6ab1ec6ac5d221a30036c9cfcf1b19f..ac45ee02f839c646ae2ccc8dbea8481a
    (`MTLResource.h`: they do not persist) and an Apple M3 Max reads zeros, in a later render
    encoder and in its first (probe `memoryless_load_heap.m`). A command buffer that uses one as
    Metal fails it for (Textures above) runs the rest of its work: Metal documents nothing of what a
-@@ -7202,21 +7202,21 @@ cache is answered compile-required on both.
+@@ -7718,21 +7718,21 @@ cache is answered compile-required on both.
    for such a pass, decided by its descriptor). Two clears of the same kind carry no note yet: a
    `Depth16Unorm` depth clear, which Vulkan converts the same way, and a clear of a half-float or
    small-float colour channel, which the device narrows from `f32` by its own rounding.
@@ -90,14 +90,14 @@ index 328942bdf6ab1ec6ac5d221a30036c9cfcf1b19f..ac45ee02f839c646ae2ccc8dbea8481a
 +  forces the original stores and all resumed renderings stay inline. Visibility queries, depth,
 +  stencil, multisample and layered rendering, resolves, extra planes, late stores and dynamic
 +  rendering retain the original stores. The initial zero clear of a `DontCare` colour remains.
- - An attachment whose home layout is shader-read-only (a texture of shader-read and render-target
-   usage) is moved to the attachment layout and back by every pass that renders into it. A pass
-   that reads it through a texture moves the whole image to the feedback layout at its first
+ - On a device without unified image layouts (`unifiedImageLayouts`, `VK_KHR_unified_image_layouts`;
+   Floor: Image layouts), an attachment whose home layout is shader-read-only (a texture of
+   shader-read and render-target usage) is moved to the attachment layout and back by every pass that
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index d4c9b2d421c1e9f587214270251943a982be2fae..aea9e2a53d5aebf7de7354e590f61635d85edae2 100644
+index f62f5bef6ff0fdbf15fe3491b757ca6607e55e9b..e3d781598e5a1ab4937acb18ff4b621671e02e87 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -303,6 +303,8 @@ pub(crate) struct Building {
+@@ -314,6 +314,8 @@ pub(crate) struct Building {
      writes_unbound: bool,
      gpu: Gpu,
      handlers: Handlers,
@@ -106,7 +106,7 @@ index d4c9b2d421c1e9f587214270251943a982be2fae..aea9e2a53d5aebf7de7354e590f61635
      /// Whether the first command buffer began: the pair was taken, and where one was, the start
      /// timestamp recorded.
      started: bool,
-@@ -661,6 +663,7 @@ impl CommandBuffer {
+@@ -678,6 +680,7 @@ impl CommandBuffer {
                              scheduled: Vec::new(),
                              completed: Vec::new(),
                          },
@@ -114,7 +114,7 @@ index d4c9b2d421c1e9f587214270251943a982be2fae..aea9e2a53d5aebf7de7354e590f61635
                          started: false,
                          stamps: None,
                          owed: None,
-@@ -1385,6 +1388,12 @@ impl Building {
+@@ -1465,6 +1468,12 @@ impl Building {
      /// layout in its last segment's end barrier, a command buffer begun for them where the
      /// segment has none, and the segment signals their semaphores.
      fn finish(&mut self) -> Result<(), Error> {
@@ -127,7 +127,7 @@ index d4c9b2d421c1e9f587214270251943a982be2fae..aea9e2a53d5aebf7de7354e590f61635
          if self.nothing_for_gpu() {
              return Ok(());
          }
-@@ -1449,16 +1458,54 @@ impl Building {
+@@ -1529,16 +1538,54 @@ impl Building {
              }
          }
          self.last().command = Some(command);
@@ -187,7 +187,7 @@ index d4c9b2d421c1e9f587214270251943a982be2fae..aea9e2a53d5aebf7de7354e590f61635
  
      /// Ends the last segment's commands, if it has any, `moves` in its end barrier and `end`, the
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index c99cef11f7ff63e2c73fe06901df0c93b4743544..b80874237fb0599b03d4a652fb96065f7799c71a 100644
+index 869e2099f40ff1cb5fb7c485907ad7598eae8e04..b74e4961ad363d0eee85304666935c673c579542 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -6,12 +6,12 @@
@@ -209,7 +209,7 @@ index c99cef11f7ff63e2c73fe06901df0c93b4743544..b80874237fb0599b03d4a652fb96065f
  //!
  //! A texture of a format the device samples but does not render, whose word's integer format it
  //! renders (`metal::format::WordAttachment`: `RGB9E5Float`, a packed 16-bit format, or an 8-bit
-@@ -120,16 +120,15 @@ pub enum VisibilityResultType {
+@@ -121,16 +121,15 @@ pub enum VisibilityResultType {
  #[non_exhaustive]
  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
  pub enum StoreAction {
@@ -229,7 +229,7 @@ index c99cef11f7ff63e2c73fe06901df0c93b4743544..b80874237fb0599b03d4a652fb96065f
      /// texture, [`Refusal::ResolveTexture`].
      MultisampleResolve,
      /// `MTLStoreActionStoreAndMultisampleResolve`: the pass keeps the texels and resolves them, as
-@@ -138,7 +137,7 @@ pub enum StoreAction {
+@@ -139,7 +138,7 @@ pub enum StoreAction {
      /// `MTLStoreActionUnknown`, left to the encoder to decide before it ends
      /// ([`RenderCommandEncoder::set_color_store_action`](crate::RenderCommandEncoder::set_color_store_action)
      /// and its depth and stencil siblings): `VK_ATTACHMENT_STORE_OP_STORE`, as Vulkan fixes the
@@ -238,7 +238,7 @@ index c99cef11f7ff63e2c73fe06901df0c93b4743544..b80874237fb0599b03d4a652fb96065f
      /// on a tile-based device this stores a target Metal would have discarded. Where the
      /// attachment names a resolve texture the rendering resolves into it, as Vulkan fixes the
      /// resolve as the rendering begins too: the encoder may then set only an action that resolves
-@@ -1587,7 +1586,7 @@ pub(crate) fn mixes_linear(
+@@ -1730,7 +1729,7 @@ pub(crate) fn mixes_linear(
      marked && (depth_or_stencil || unmarked)
  }
  
@@ -266,7 +266,7 @@ index a9b0346f9976cc20590c6a2f9cce9b236be39a49..1c46ca3b25a1af7f3a2da5fe27b163d0
          if self.open {
              self.spans.last_mut().unwrap().interrupts += 1;
 diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
-index 2ea831dd505bc922d8decae8cb957c8d897fd9fa..1c308544ed8ae7ce2c08e1ee6f1890bf08342adb 100644
+index 531df738d7b286686ce36cc55793d137c03ab331..ec0bd12c83c57f83a2ed27829aa5219445164894 100644
 --- a/crates/metal2vulkan-runtime/src/record.rs
 +++ b/crates/metal2vulkan-runtime/src/record.rs
 @@ -30,6 +30,8 @@ pub(crate) struct Recorder {
@@ -341,7 +341,7 @@ index 2ea831dd505bc922d8decae8cb957c8d897fd9fa..1c308544ed8ae7ce2c08e1ee6f1890bf
              .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
          Ok(buffer)
      }
-@@ -289,6 +320,8 @@ impl Recorders {
+@@ -308,6 +339,8 @@ impl Recorders {
              pool,
              buffers: Vec::new(),
              used: 0,
@@ -350,7 +350,7 @@ index 2ea831dd505bc922d8decae8cb957c8d897fd9fa..1c308544ed8ae7ce2c08e1ee6f1890bf
              hazards: Hazards::default(),
          })
      }
-@@ -315,6 +348,7 @@ impl Recorders {
+@@ -336,6 +369,7 @@ impl Recorders {
          // the pool to be destroyed.
          let reset = unsafe { core.device.reset_command_pool(recorder.pool, flags) };
          recorder.used = 0;
@@ -359,7 +359,7 @@ index 2ea831dd505bc922d8decae8cb957c8d897fd9fa..1c308544ed8ae7ce2c08e1ee6f1890bf
              true => recorder.hazards.clear(),
              false => recorder.hazards = Hazards::default(),
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55b7d3d96a 100644
+index e5429ae5428e6320905037136251d955f41c39cf..d78cec9280c204aadb1aea9a8f127784904f80e7 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -10,6 +10,10 @@
@@ -373,7 +373,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
  //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
  //! command, makes their writes visible to it, and moves each attachment whose home is
  //! shader-read-only to the attachment layout; an attachment whose home is general or the
-@@ -933,8 +937,9 @@ pub struct RenderCommandEncoder {
+@@ -947,8 +951,9 @@ pub struct RenderCommandEncoder {
      building: Option<Box<Building>>,
      /// The checked pass, for its second barrier and to begin its rendering again.
      pass: Pass,
@@ -384,7 +384,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
      /// The vertex function's argument tables, then the fragment function's, then a mesh state's
      /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
      tables: [Tables; TABLES],
-@@ -1101,8 +1106,14 @@ impl CommandBuffer {
+@@ -1119,8 +1124,14 @@ impl CommandBuffer {
          // nothing uses the borrow after that, and a refused descriptor drops it with no use.
          let core = unsafe { Uncounted::of(building.device.core()) };
          match begin(&mut building, &core, descriptor) {
@@ -400,7 +400,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
                  let raster = Raster {
                      positions: pass.positions.is_some(),
                      ..Raster::default()
-@@ -1112,6 +1123,7 @@ impl CommandBuffer {
+@@ -1130,6 +1141,7 @@ impl CommandBuffer {
                      core,
                      building: Some(building),
                      command,
@@ -408,7 +408,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
                      tables: std::array::from_fn(|_| Tables::new()),
                      memoryless: false,
                      pipeline: None,
-@@ -1158,7 +1170,7 @@ impl CommandBuffer {
+@@ -1176,7 +1188,7 @@ impl CommandBuffer {
                      wrote: false,
                      drew: false,
                      pass_drew: false,
@@ -417,7 +417,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
                      took_back: false,
                      owed: false,
                      moved: Vec::new(),
-@@ -1186,6 +1198,19 @@ impl CommandBuffer {
+@@ -1204,6 +1216,19 @@ impl CommandBuffer {
      }
  }
  
@@ -437,7 +437,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
  /// How the begin of a pass of Vulkan render area `reach` reaches its attachment `t`
  /// (`crate::over`): whole where the pass's load writes it whole before anything reads it,
  /// `Clear` or `DontCare` over its level, where one in an image of its own over a buffer takes no
-@@ -1205,7 +1230,7 @@ fn begin(
+@@ -1223,7 +1248,7 @@ fn begin(
      building: &mut Building,
      core: &Arc<Core>,
      descriptor: &RenderPassDescriptor,
@@ -446,7 +446,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
      let mut pass = Pass::check(core, descriptor)?;
      // Make the image of floats, pipelines and parameter blocks before recording commands.
      // A pass may mix 4:4:4 and 4:2:0. Each load reads the planes through their index and
-@@ -1253,7 +1278,7 @@ fn begin(
+@@ -1283,7 +1308,7 @@ fn begin(
      }
      // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
      if !core.feedback_loop {
@@ -455,7 +455,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
      }
      // The attachments, and where the pass resolves the resolve textures, which the pass writes:
      // a pass that resolves nothing walks no resolve.
-@@ -1491,7 +1516,25 @@ fn begin(
+@@ -1525,7 +1550,25 @@ fn begin(
      if let Some(trace) = building.pass_trace() {
          trace.render(device, command, &pass, descriptor);
      }
@@ -482,7 +482,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
  }
  
  /// Before the end of a rendering the encoder began: the attachment feedback loop's enable set to
-@@ -2938,7 +2981,7 @@ impl RenderCommandEncoder {
+@@ -2975,7 +3018,7 @@ impl RenderCommandEncoder {
      }
  
      /// `setColorStoreAction:atIndex:`: the store action of the colour attachment at `index`, which
@@ -491,7 +491,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
      /// ([`StoreAction::Unknown`]), so a `Store` or a `DontCare` changes nothing the device does:
      /// the texels are kept, one of the outcomes Metal allows a `DontCare`. An attachment with a
      /// resolve texture began resolving into it, so an action that resolves changes nothing
-@@ -2954,7 +2997,12 @@ impl RenderCommandEncoder {
+@@ -2991,7 +3034,12 @@ impl RenderCommandEncoder {
          action: StoreAction,
          index: usize,
      ) -> Result<(), Error> {
@@ -505,7 +505,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
      }
  
      /// `setDepthStoreAction:`: the store action of the depth attachment, as
-@@ -5723,8 +5771,8 @@ impl RenderCommandEncoder {
+@@ -5840,8 +5888,8 @@ impl RenderCommandEncoder {
              return Ok(());
          }
          self.shadows_written();
@@ -515,7 +515,7 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
              // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
              // until it retires.
              unsafe {
-@@ -5944,6 +5992,56 @@ impl RenderCommandEncoder {
+@@ -6061,6 +6109,56 @@ impl RenderCommandEncoder {
          images.any(|image| pass.clears(image) || resolves(image))
      }
  
@@ -572,15 +572,15 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
      /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
      /// rendering again, loading what it stored; the rendering's draws since it began are
      /// unwritten again. Counted in
-@@ -5970,6 +6068,7 @@ impl RenderCommandEncoder {
-             }
+@@ -6095,6 +6193,7 @@ impl RenderCommandEncoder {
+         if !self.begun {
              self.rendering();
          }
 +        self.execute_deferred(false);
          let building = (self.building.as_deref_mut())
              .expect("an encoder holds its command buffer's recording until it ends");
          let core = &*self.core;
-@@ -6027,6 +6126,7 @@ impl RenderCommandEncoder {
+@@ -6156,6 +6255,7 @@ impl RenderCommandEncoder {
          if self.pass.resolving {
              self.written_again();
          }
@@ -589,19 +589,19 @@ index 97a65a50b706ed6e1f2642ed387a4ba0eef2edec..81f21a8e6116a86e99052817dc9dcd55
              return;
          };
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 4374d3489ce6dc9dc276305bba75f9b416bdce29..e8865cd1fda672571cde61b1fcc39d2d1a19e708 100644
+index c9875c40397527c277d42bfd397ea24b1bcd56c7..fd49a01c7aec6467f9582852982955e416c279e4 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -52,7 +52,7 @@
+@@ -63,7 +63,7 @@
  use crate::counters::Gauge;
  use crate::device::{lock, Core};
  use crate::error::Error;
 -use crate::pass::{Pass, Target};
 +use crate::pass::{LoadAction, Pass, RenderPassDescriptor, StoreAction, Target};
  use crate::reaper::{Free, Job};
+ use crate::texture::AttachmentView;
  use ash::vk;
- use metal2vulkan::pipeline::IN_PLACE_COLORS;
-@@ -175,6 +175,18 @@ impl Shape {
+@@ -194,6 +194,18 @@ impl Shape {
          }
      }
  
@@ -620,7 +620,7 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..e8865cd1fda672571cde61b1fcc39d2d
      /// The same object with every attachment but a resolve's loaded: a pass's begin again after
      /// its encoder ended its rendering early, which loads what it stored. A resolve's attachment,
      /// which each resolve writes whole, keeps its load.
-@@ -558,6 +570,10 @@ impl Shape {
+@@ -672,6 +684,10 @@ impl Shape {
          (self.inputs.iter().flatten().enumerate()).all(|(at, input)| self.colors[at] == *input)
      }
  
@@ -631,17 +631,17 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..e8865cd1fda672571cde61b1fcc39d2d
      /// Each attachment's load and its stencil load.
      pub(crate) fn loads(&self) -> Vec<(vk::AttachmentLoadOp, vk::AttachmentLoadOp)> {
          (self.attachments.iter())
-@@ -600,6 +616,8 @@ pub(crate) struct Begun {
- pub(crate) struct BegunHeld {
-     begin: Arc<Object>,
-     resume: Arc<Object>,
+@@ -719,6 +735,8 @@ pub(crate) struct BegunHeld {
+     shape: Shape,
+     /// The twin that loads every attachment, once the encoder ended the rendering early.
+     resume: OnceLock<Arc<Object>>,
 +    /// An uninterrupted pass may omit the final stores of these memoryless colours.
 +    discard: Option<(Arc<Object>, u32)>,
      framebuffer: Arc<Framebuffer>,
  }
  
-@@ -634,6 +652,59 @@ impl Begun {
-             true => &held.resume,
+@@ -776,6 +794,59 @@ impl Begun {
+                 .expect("the twin is made before the rendering ends early (`Begun::resume`)"),
              false => &held.begin,
          };
 +        // SAFETY: the caller records inline commands in this rendering.
@@ -700,14 +700,16 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..e8865cd1fda672571cde61b1fcc39d2d
          let [width, height] = pass.reach;
          let info = vk::RenderPassBeginInfo::default()
              .render_pass(object.pass)
-@@ -643,18 +714,67 @@ impl Begun {
+@@ -785,18 +856,67 @@ impl Begun {
                  extent: vk::Extent2D { width, height },
              })
              .clear_values(&self.clears);
 -        let contents = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
+-        // SAFETY: as the caller states; the framebuffer was made with the pass's own object, which
+-        // its twin is compatible with, of the pass's views; the render area is the framebuffer's.
 +        let contents = vk::SubpassBeginInfo::default().contents(contents);
-         // SAFETY: as the caller states; the framebuffer was made with a render pass object
-         // compatible with both, of the pass's views; the render area is the framebuffer's.
++        // SAFETY: as the caller states; the framebuffer was made with a render pass object
++        // compatible with both, of the pass's views; the render area is the framebuffer's.
          unsafe {
 -            device.cmd_begin_render_pass2(command, &info, &contents);
 -            if object.subpass > 0 {
@@ -771,7 +773,7 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..e8865cd1fda672571cde61b1fcc39d2d
  /// The depth a depth target clears to.
  fn depth_clear(t: &Target) -> f32 {
      // SAFETY: a depth target's clear value is a depth and stencil one (`Pass::check`).
-@@ -701,7 +821,11 @@ fn color(t: &Target) -> Laid {
+@@ -866,7 +986,11 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
  /// What a pass's begins name, on `core`'s device without the feedback loop.
  ///
  /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
@@ -783,11 +785,11 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..e8865cd1fda672571cde61b1fcc39d2d
 +) -> Result<Begun, Error> {
      let passes = &core.render_passes;
      let mut laid: Vec<Laid> = Vec::new();
-     let mut push = |l: Laid| {
-@@ -818,6 +942,15 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
-         true => Arc::clone(&begin),
-         false => kept.pass(core, &resumed)?,
+     let mut push = |l| {
+@@ -960,12 +1084,22 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
      };
+     let begin = kept.pass(core, &shape)?;
+     let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
 +    let mask = discardable(pass, desc);
 +    let discard = if mask != 0 {
 +        // This variant is optional. The regular pass is still valid if it cannot be made.
@@ -798,21 +800,20 @@ index 4374d3489ce6dc9dc276305bba75f9b416bdce29..e8865cd1fda672571cde61b1fcc39d2d
 +        None
 +    };
      drop(kept);
-     let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
-     let framebuffer = framebuffer(core, &resume, &views, pass)?;
-@@ -825,6 +958,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+     Ok(Begun {
          held: Arc::new(BegunHeld {
              begin,
-             resume,
+             shape,
+             resume: OnceLock::new(),
 +            discard,
              framebuffer,
          }),
          clears: laid.iter().map(|l| l.clear).collect(),
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 02627dca32e18bd4e48dc70454fc20e78238262c..dd7faedf2c7e7d0c322ed31be0e38ead87e05473 100644
+index 47df7ed1236a87910820e095a6988e3d99d01beb..aaa62a54c607552ed492fbb818a97fd55597f8c3 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -685,6 +685,7 @@ labels! {
+@@ -718,6 +718,7 @@ labels! {
      MemorylessGpuRun = "memoryless_gpu_run",
      MemorylessHeap = "memoryless_heap",
      MemorylessRefusals = "memoryless_refusals",
@@ -933,10 +934,10 @@ index 95f289adb37e6ef2e6425b39ae840a36bdae3419..51db10aeb406617c1d33542b0910995b
      fn every_device_fails_a_memoryless_texture_s_blits_refuses_its_views_and_runs_the_rest() {
          each_device(Label::MemorylessRefusals, |name, _, device| {
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index 241eaa7f47db30c7f406b64523001c249770be85..f931fc0b33447d48213ad0631177c8701ee06ea3 100644
+index edfbc5d414cf4cdc603b4a59096284ef5348ee0f..eace9b6e2fabffc2f8e4728516adff8d3d65f5d7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-@@ -105,6 +105,25 @@ fn one_depth_and_stencil_attachment() {
+@@ -119,6 +119,25 @@ fn one_depth_and_stencil_attachment() {
      assert!(depth == [Some((D, FOUR))]);
  }
  
@@ -963,10 +964,10 @@ index 241eaa7f47db30c7f406b64523001c249770be85..f931fc0b33447d48213ad0631177c870
  fn the_begin_again_loads_everything() {
      for inputs in [false, true] {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index f2ad3f840b002e5485b9e4590cd0a716426a85be..9edb9ba257bf787df5c0a7b9b3d30ec31a98c667 100644
+index b940d63b62421edef9ff1209b073d3ddbb22c18a..57232732d91734fb41c5ab9e12c2eecd57e27f47 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -87,11 +87,9 @@ pub enum StorageMode {
+@@ -89,11 +89,9 @@ pub enum StorageMode {
      Private,
      /// `MTLStorageModeMemoryless`: a device image as a Private texture's, in device memory of its
      /// own, where Metal's on an Apple GPU has none (the crate's README, the known gaps of

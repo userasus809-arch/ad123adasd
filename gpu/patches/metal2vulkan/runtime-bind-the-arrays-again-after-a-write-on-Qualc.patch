@@ -34,25 +34,25 @@ Upstream-Status: Pending
 Signed-off-by: girlyoulookthebest <36124063+girlyoulookthebest@users.noreply.github.com>
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs     | 28 +++++++++++-
+ crates/metal2vulkan-runtime/src/arrays.rs     | 24 +++++++++-
  crates/metal2vulkan-runtime/src/command.rs    | 44 ++++++++++++++++---
  crates/metal2vulkan-runtime/src/device.rs     | 14 +++++-
  .../src/render_encoder.rs                     |  5 ++-
- 4 files changed, 82 insertions(+), 9 deletions(-)
+ 4 files changed, 78 insertions(+), 9 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index fd4af1d5385e63dceb511181004f6a1032d6186a..6567daac0b5c4d687d936e0a33a5094af5cf67f6 100644
+index 4d2c24fab8806f53bd74c26c4f6509e275030046..249fddef73a832d80581829e10f49e97e677b64e 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
-@@ -85,6 +85,7 @@ use metal2vulkan::pipeline::{
+@@ -87,6 +87,7 @@ use metal2vulkan::pipeline::{
+     SECOND_PLANE_SET,
  };
- use std::collections::HashMap;
  use std::ops::Range;
 +use std::sync::atomic::{AtomicU64, Ordering};
  use std::sync::Mutex;
  
  /// A sampled element's view and the layout its image is in whenever work samples it.
-@@ -756,6 +757,8 @@ pub(crate) struct Arrays {
+@@ -799,6 +800,8 @@ pub(crate) struct Arrays {
      /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
      fallback: Option<NullFallback>,
      occupancy: Option<Mutex<Occupancy>>,
@@ -61,7 +61,7 @@ index fd4af1d5385e63dceb511181004f6a1032d6186a..6567daac0b5c4d687d936e0a33a5094a
      pub(crate) grants: Mutex<Grants>,
      /// The sampler each sampler array's element at each index holds, plain, comparison and
      /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
-@@ -816,11 +819,26 @@ impl Arrays {
+@@ -862,11 +865,26 @@ impl Arrays {
          Some((self.fallback?.occupancy_buffer, offset, bytes))
      }
  
@@ -89,47 +89,15 @@ index fd4af1d5385e63dceb511181004f6a1032d6186a..6567daac0b5c4d687d936e0a33a5094a
      /// The set layouts of every pipeline: set 0, then set 1.
      pub(crate) fn set_layouts(&self) -> [vk::DescriptorSetLayout; 2] {
          [self.first, self.layout]
-@@ -953,6 +971,7 @@ impl Arrays {
-                 match (plane, planes) {
-                     (Some(plane), Some(set)) => {
-                         write_plane(device, set, index, plane);
-+                        self.wrote();
-                         self.set_live(
-                             OCCUPANCY_SECOND_PLANE_WORD_BASE,
-                             index,
-@@ -1071,6 +1090,7 @@ impl Arrays {
-         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
-         // a null buffer view is a null descriptor under `nullDescriptor`.
-         unsafe { device.update_descriptor_sets(&writes, &[]) };
-+        self.wrote();
-         if u_live {
-             self.set_live(OCCUPANCY_UNIFORM_TEXEL_WORD_BASE, index, true);
-         }
-@@ -1159,6 +1179,7 @@ impl Arrays {
-                     ),
-                 )
-             };
-+            self.wrote();
-         }
-     }
- 
-@@ -1232,6 +1253,7 @@ impl Arrays {
-         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
-         // a null image view is a null descriptor under `nullDescriptor`.
+@@ -1280,6 +1298,7 @@ impl Arrays {
+         // element written is the index's owner's alone. Where null descriptors are unavailable
+         // each null slot uses the arrays' fallback view.
          unsafe { device.update_descriptor_sets(&writes[..count], &[]) };
 +        self.wrote();
-         if sampled_live {
-             self.set_live(OCCUPANCY_SAMPLED_WORD_BASE, index, true);
-         }
-@@ -1266,6 +1288,7 @@ impl Arrays {
-         // update-unused-while-pending, the element is the index's owner's alone, and a null image
-         // view is a null descriptor under `nullDescriptor`.
-         unsafe { device.update_descriptor_sets(&[write], &[]) };
-+        self.wrote();
-         if live {
-             self.set_live(OCCUPANCY_SAMPLED_WORD_BASE, index + TEXTURES, true);
-         }
-@@ -1512,6 +1535,7 @@ impl Arrays {
+     }
+ 
+     /// For the device tests: how many `vkUpdateDescriptorSets` calls placements and vacatings of
+@@ -1537,6 +1556,7 @@ impl Arrays {
          // update-unused-while-pending, so elements of other owners may be written meanwhile, and
          // a null image view is a null descriptor under `nullDescriptor`.
          unsafe { device.update_descriptor_sets(&[write], &[]) };
@@ -137,7 +105,7 @@ index fd4af1d5385e63dceb511181004f6a1032d6186a..6567daac0b5c4d687d936e0a33a5094a
          if let Some(bits) = &self.occupancy {
              let mut bits = lock(bits);
              for (i, &view) in views.iter().enumerate() {
-@@ -1575,6 +1599,7 @@ impl Arrays {
+@@ -1600,6 +1620,7 @@ impl Arrays {
          // SAFETY: the caller's contract; the bindings are update-after-bind and
          // update-unused-while-pending, so elements of other owners may be written meanwhile.
          unsafe { device.update_descriptor_sets(&writes, &[]) };
@@ -145,7 +113,7 @@ index fd4af1d5385e63dceb511181004f6a1032d6186a..6567daac0b5c4d687d936e0a33a5094a
      }
  
      /// Destroys set 1.
-@@ -1775,6 +1800,7 @@ impl Made {
+@@ -1800,6 +1821,7 @@ impl Made {
              plain,
              compare,
              fallback: self.fallback,
@@ -154,10 +122,10 @@ index fd4af1d5385e63dceb511181004f6a1032d6186a..6567daac0b5c4d687d936e0a33a5094a
              samplers: Mutex::new(
                  vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index aea9e2a53d5aebf7de7354e590f61635d85edae2..7a8ff4eaee9fa91825357e64d2a80b615fa905fa 100644
+index e3d781598e5a1ab4937acb18ff4b621671e02e87..e28516e722ebb357a52ac0163d420ca777151766 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -340,6 +340,14 @@ pub(crate) struct Building {
+@@ -351,6 +351,14 @@ pub(crate) struct Building {
      /// Whether the current segment's command buffer has set 2, the second-plane array, bound at
      /// the compute and at the graphics bind point ([`bind_planes`](Self::bind_planes)).
      planes: [bool; 2],
@@ -172,7 +140,7 @@ index aea9e2a53d5aebf7de7354e590f61635d85edae2..7a8ff4eaee9fa91825357e64d2a80b61
      /// The push constant bytes the current segment's command buffer holds.
      pushed: Pushed,
      /// The current segment wrote memory the host may read: its end barrier reaches the host.
-@@ -674,6 +682,8 @@ impl CommandBuffer {
+@@ -691,6 +699,8 @@ impl CommandBuffer {
                          drawn: None,
                          looped: None,
                          planes: [false; 2],
@@ -181,7 +149,7 @@ index aea9e2a53d5aebf7de7354e590f61635d85edae2..7a8ff4eaee9fa91825357e64d2a80b61
                          pushed: Pushed::default(),
                          host_written: false,
                          vertex: Vec::new(),
-@@ -1843,7 +1853,7 @@ impl Building {
+@@ -1992,7 +2002,7 @@ impl Building {
          // SAFETY: by the caller; the layout and set 1 are the device's, set 1 of that layout and
          // update-after-bind.
          unsafe {
@@ -190,7 +158,7 @@ index aea9e2a53d5aebf7de7354e590f61635d85edae2..7a8ff4eaee9fa91825357e64d2a80b61
                  core.device.cmd_bind_descriptor_sets(
                      command,
                      vk::PipelineBindPoint::COMPUTE,
-@@ -1885,7 +1895,12 @@ impl Building {
+@@ -2034,7 +2044,12 @@ impl Building {
          point: vk::PipelineBindPoint,
      ) -> Result<bool, Error> {
          let at = usize::from(point == vk::PipelineBindPoint::GRAPHICS);
@@ -204,7 +172,7 @@ index aea9e2a53d5aebf7de7354e590f61635d85edae2..7a8ff4eaee9fa91825357e64d2a80b61
              return Ok(false);
          }
          // SAFETY: the device is the set's.
-@@ -1902,6 +1917,7 @@ impl Building {
+@@ -2051,6 +2066,7 @@ impl Building {
              (core.device).cmd_bind_descriptor_sets(command, point, layout, 2, &[set], &[]);
          }
          self.planes[at] = true;
@@ -212,7 +180,7 @@ index aea9e2a53d5aebf7de7354e590f61635d85edae2..7a8ff4eaee9fa91825357e64d2a80b61
          Ok(true)
      }
  
-@@ -1941,19 +1957,37 @@ impl Building {
+@@ -2090,19 +2106,37 @@ impl Building {
          Ok(())
      }
  
@@ -254,7 +222,7 @@ index aea9e2a53d5aebf7de7354e590f61635d85edae2..7a8ff4eaee9fa91825357e64d2a80b61
          self.drawn = Some(pipeline);
          if needed && !strides {
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index daa646a1e72a55a305dc1a665a00532b1f8bbd36..582a5f310d325015e21ff5c4a21641baa7e9e2be 100644
+index 23d2847fa461a8d6454610b75d30c9bbd4e6d5a0..9670b3359c0f75e3ee17468a68cdc46083730613 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -279,6 +279,15 @@ pub(crate) struct Core {
@@ -273,7 +241,7 @@ index daa646a1e72a55a305dc1a665a00532b1f8bbd36..582a5f310d325015e21ff5c4a21641ba
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -1095,7 +1104,9 @@ impl Device {
+@@ -1174,7 +1183,9 @@ impl Device {
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
              max_vertex_stride: limits.max_vertex_input_binding_stride,
          };
@@ -284,7 +252,7 @@ index daa646a1e72a55a305dc1a665a00532b1f8bbd36..582a5f310d325015e21ff5c4a21641ba
          let driver_id = vulkan12.driver_id.as_raw();
          if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
              eprintln!(
-@@ -1155,6 +1166,7 @@ impl Device {
+@@ -1234,6 +1245,7 @@ impl Device {
              device_local,
              unified_memory,
              adreno_two_subpasses,
@@ -293,10 +261,10 @@ index daa646a1e72a55a305dc1a665a00532b1f8bbd36..582a5f310d325015e21ff5c4a21641ba
              ticks,
              calibrated,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 81f21a8e6116a86e99052817dc9dcd55b7d3d96a..41fcd630cff8d6a9899a038fb6bea81f57b02835 100644
+index d78cec9280c204aadb1aea9a8f127784904f80e7..01f202d308a50e85bcc5aa68454c5c2d98f71f9e 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1603,7 +1603,7 @@ unsafe fn record_ycbcr_rendering(
+@@ -1637,7 +1637,7 @@ unsafe fn record_ycbcr_rendering(
      };
      let push = block.to_le_bytes();
      // Its pipeline holds its strides and the attachment feedback loop's enable static.
@@ -305,7 +273,7 @@ index 81f21a8e6116a86e99052817dc9dcd55b7d3d96a..41fcd630cff8d6a9899a038fb6bea81f
      // SAFETY: the caller's contract; the pipeline is of the device's layout (set 2's where it
      // reads set 2, which agrees with it up to set 1), its viewport and scissor dynamic.
      unsafe {
-@@ -4685,7 +4685,8 @@ impl RenderCommandEncoder {
+@@ -4791,7 +4791,8 @@ impl RenderCommandEncoder {
          }
          self.wrote |= writes_memory;
          (self.drew, self.pass_drew) = (true, true);

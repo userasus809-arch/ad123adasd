@@ -4,34 +4,73 @@ Date: Mon, 14 Dec 2026 05:54:21 -0600
 Subject: [PATCH] copied: skip merge_back on read-only shader buffers and
  compare chunks directly
 
-Previously SetVertexBuffer/SetFragmentBuffer marked every bound copied buffer as read+write, forcing merge_back to scan gigabytes of slow host-visible Vulkan memory on completion even when the render pipeline only reads shader buffers. Both copy_in_use and merge_back also copied every unchanged 4 KiB chunk into a stack buffer before comparing.
+The runtime can rule out writes to an entire block. Keep the buffer
+ranges beside that check so a writable slot does not force a scan of
+read-only buffers in the same block. Record reads over the whole bound
+buffer, including bytes before a nonzero offset. Mark the slots written
+by the active pipeline at draw time, and all bound slots for indirect
+command buffers. Track each bind only after the runtime accepts it.
 
-Track bound copied vertex/fragment buffers in RtRenderEncoder, record full-buffer reads with Used::buffer_read (preserving valid reads preceding a nonzero binding offset), mark slots writable only on draws whose pipeline writes them (or conservatively all bound slots on ICB execution), and add direct aarch64 NEON 64-byte chunk_matches() before read_chunk().
+Compare unchanged chunks directly, in 64-byte groups with NEON on
+aarch64. A chunk reached for writing for the first time still needs its
+base, even on a match. Keep the snapshot that was compared so a later
+guest write survives until the next sync.
+
+Check every byte position, a read followed by a write, and a pipeline
+change without rebinding in the Vulkan encoder.
 
 Upstream-Status: Pending
 Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- .../src/rt_platform/copied.rs                 | 122 ++++++
- .../src/rt_platform/render.rs                 | 383 +++++++++++++++++-
- 2 files changed, 493 insertions(+), 12 deletions(-)
+ .../src/rt_platform/copied.rs                 | 152 ++++++-
+ .../src/rt_platform/render.rs                 | 418 ++++++++++++++++--
+ 2 files changed, 541 insertions(+), 29 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a438e06fac 100644
+index 0e35162533c7a22cc9cda9279937c6be361691af..2cf7a96b6b8be4bf00d947e04303ade353afd0eb 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-@@ -1290,6 +1290,10 @@ impl Copied {
-             let was = &mut base[chunk];
+@@ -1797,9 +1797,10 @@ impl Copied {
+         for chunk in chunks.flatten() {
+             scanned += CHUNK.to_u64();
              let at = chunk * CHUNK;
-             // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
-+            if unsafe { chunk_matches(self.home.as_ptr().add(at), was) } {
+-            // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
+-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
+-            let given = base.is_given(chunk);
++            // An unchanged chunk still needs its first writable snapshot. Give it
++            // exactly the bytes this compare reads, even if the guest writes again.
++            let give =
++                !base.is_given(chunk) && writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
+             let was: &mut [u64; WORDS] = match base.of(chunk) {
+                 Some(was) => was,
+                 None => {
+@@ -1808,6 +1809,14 @@ impl Copied {
+                     &mut agreed
+                 }
+             };
++            // SAFETY: the chunk lies in the pages, mapped until the copy goes.
++            let home = unsafe { self.home.as_ptr().add(at) };
++            // SAFETY: the same CHUNK bytes are readable.
++            if !give && unsafe { chunk_matches(home, was) } {
 +                continue;
 +            }
-+            // SAFETY: as above.
-             unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
-             if now == *was {
-                 continue;
-@@ -1385,6 +1389,10 @@ impl Copied {
-             let was = &mut base[chunk];
++            // SAFETY: as above. The guest may have written since the fast comparison.
++            unsafe { read_chunk(home, &mut now) };
+             if now != *was {
+                 runs.add(chunk);
+                 for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+@@ -1821,7 +1830,7 @@ impl Copied {
+                     }
+                 }
+             }
+-            if !given && writes.as_mut().is_some_and(|runs| reaches(runs, chunk)) {
++            if give {
+                 #[cfg(test)]
+                 BEFORE_GIVE.with_borrow_mut(|hook| {
+                     if let Some(hook) = hook {
+@@ -1916,6 +1925,10 @@ impl Copied {
+             scanned += CHUNK.to_u64();
              let at = chunk * CHUNK;
              // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
 +            if unsafe { chunk_matches(self.copy.as_ptr().add(at), was) } {
@@ -41,7 +80,7 @@ index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a4
              unsafe { read_chunk(self.copy.as_ptr().add(at), &mut gpu) };
              if gpu == *was {
                  continue;
-@@ -1478,6 +1486,47 @@ impl Runs {
+@@ -2028,6 +2041,48 @@ impl Runs {
      }
  }
  
@@ -55,6 +94,7 @@ index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a4
 +    #[cfg(target_arch = "aarch64")]
 +    {
 +        use std::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u32, vorrq_u8, vreinterpretq_u32_u8};
++        const { assert!(CHUNK.is_multiple_of(64)) };
 +        let b = was.as_ptr().cast::<u8>();
 +        let mut off = 0usize;
 +        while off < CHUNK {
@@ -89,7 +129,7 @@ index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a4
  /// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
  /// read.
  ///
-@@ -2208,4 +2257,77 @@ mod tests {
+@@ -3389,4 +3444,93 @@ mod tests {
          runs.add_run(last + 3..last + 5);
          assert_eq!(runs.whole, Some(0..last + 5));
      }
@@ -101,9 +141,10 @@ index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a4
 +        for (i, byte) in buf.iter_mut().enumerate() {
 +            *byte = (i.wrapping_mul(31) ^ 0x5a) as u8;
 +        }
++        // SAFETY: the buffer holds one full chunk for each read below.
 +        unsafe { read_chunk(buf.as_ptr(), &mut was) };
 +        assert!(unsafe { chunk_matches(buf.as_ptr(), &was) });
-+        for pos in [0, 1, 15, 16, 63, 64, 511, 2048, CHUNK - 1] {
++        for pos in 0..CHUNK {
 +            buf[pos] ^= 1;
 +            assert!(
 +                !unsafe { chunk_matches(buf.as_ptr(), &was) },
@@ -129,17 +170,25 @@ index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a4
 +        // CPU modifies byte 4092 (end of chunk 0, preceding a 4096-byte binding offset).
 +        let sentinel = 0xdead_beefu32.to_le_bytes();
 +        // SAFETY: `CHUNK - 4..CHUNK` lies within `pages`.
-+        unsafe { std::ptr::copy_nonoverlapping(sentinel.as_ptr(), home.as_ptr().add(CHUNK - 4), 4) };
++        unsafe {
++            std::ptr::copy_nonoverlapping(sentinel.as_ptr(), home.as_ptr().add(CHUNK - 4), 4)
++        };
 +
 +        let used = Used::default();
-+        used.add_ranges(&copied, false, 0, [0..len.to_u64()]);
++        used.add_ranges(&copied, false, 0, std::iter::once(0..len.to_u64()));
 +        let uses = used.take();
 +        let u = &uses[0];
-+        assert!(u.writes.is_empty(), "read-only binding must have no write ranges");
-+        copied.copy_in_use(u.reads.chunks(&u.writes, len), true);
++        assert!(
++            u.writes.is_empty(),
++            "read-only binding must have no write ranges"
++        );
++        copy_in(&uses);
++        assert_eq!(copied.base_bytes(), 0, "read-only chunks need no base");
 +        let mut got = [0u8; 4];
 +        // SAFETY: `CHUNK - 4..CHUNK` lies within `copied.copy`.
-+        unsafe { std::ptr::copy_nonoverlapping(copied.copy.as_ptr().add(CHUNK - 4), got.as_mut_ptr(), 4) };
++        unsafe {
++            std::ptr::copy_nonoverlapping(copied.copy.as_ptr().add(CHUNK - 4), got.as_mut_ptr(), 4)
++        };
 +        assert_eq!(
 +            got, sentinel,
 +            "chunk before binding offset must be synced for read-only shader access"
@@ -147,18 +196,25 @@ index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a4
 +        // A stray GPU write is not merged back when the command buffer only read the buffer.
 +        // SAFETY: `CHUNK` lies within `copied.copy` and `pages`.
 +        unsafe { copied.copy.as_ptr().add(CHUNK).write(0x77) };
-+        copied.merge_back(u.writes.chunks(&Ranges::EMPTY, len));
++        merge_back(&uses, false);
++        // SAFETY: the second chunk is in the pages.
 +        assert_eq!(unsafe { home.as_ptr().add(CHUNK).read() }, 0);
 +
 +        // Once a draw with a writable pipeline marks the buffer writable, GPU writes merge back.
 +        let used = Used::default();
-+        used.add_ranges(&copied, false, 0, [0..len.to_u64()]);
-+        used.add_ranges(&copied, true, 0, [0..len.to_u64()]);
++        used.add_ranges(&copied, false, 0, std::iter::once(0..len.to_u64()));
++        used.add_ranges(&copied, true, 0, std::iter::once(0..len.to_u64()));
 +        let uses = used.take();
-+        let u = &uses[0];
-+        copied.copy_in_use(u.reads.chunks(&u.writes, len), true);
++        copy_in(&uses);
++        assert_eq!(
++            copied.base_bytes(),
++            len.to_u64(),
++            "including unchanged chunk 0"
++        );
++        // SAFETY: the second chunk is in the copy.
 +        unsafe { copied.copy.as_ptr().add(CHUNK).write(0x99) };
-+        copied.merge_back(u.writes.chunks(&Ranges::EMPTY, len));
++        merge_back(&uses, false);
++        // SAFETY: the second chunk is in the pages.
 +        assert_eq!(
 +            unsafe { home.as_ptr().add(CHUNK).read() },
 +            0x99,
@@ -168,10 +224,10 @@ index cd60c13235f523ffaeb395c5831c8ce5beabbb33..a6b117d2da4bf65bfdfcd36f6fe347a4
 +    }
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517d84face5 100644
+index 2c89cc6a6599e576888fb0d7eb321fc3da9ae7cf..4a100cdbd4672982c92783370a7ad64f96bab5e6 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-@@ -184,6 +184,70 @@ struct Open {
+@@ -190,6 +190,66 @@ struct Open {
      /// What its pass and commands name, for a lost device's lines (`super::fault`'s docs, "The
      /// command buffers in flight"), which join its command buffer's as it ends or goes.
      naming: Naming,
@@ -182,52 +238,48 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
 +
 +/// Tracks copied buffers bound to vertex/fragment buffer slots (`0..31`) so draws only mark
 +/// slots writable when the active render pipeline can actually write them.
++#[derive(Default)]
 +struct CopiedBuffers {
 +    vertex: [Option<RtObj<RtBuffer>>; 31],
 +    fragment: [Option<RtObj<RtBuffer>>; 31],
 +    write_masks: (u32, u32),
 +}
 +
-+impl Default for CopiedBuffers {
-+    fn default() -> Self {
-+        Self {
-+            vertex: std::array::from_fn(|_| None),
-+            fragment: std::array::from_fn(|_| None),
-+            write_masks: (0, 0),
-+        }
-+    }
-+}
-+
 +impl CopiedBuffers {
-+    fn set_slot(
++    /// Record each bind as rt accepts it. A refused bind leaves the previous
++    /// buffer in the slot, including when a multi-buffer bind stops part way.
++    fn bind(
 +        slots: &mut [Option<RtObj<RtBuffer>>; 31],
-+        index: u64,
++        index: u32,
 +        buffer: Option<&RtObj<RtBuffer>>,
++        used: &Used,
 +    ) {
-+        if let Ok(i) = usize::try_from(index)
-+            && i < slots.len()
-+        {
-+            slots[i] = buffer.filter(|b| b.copied().is_some()).map(|b| b.clone_ref());
++        let Some(slot) = slots.get_mut(index as usize) else {
++            return;
++        };
++        let Some(buffer) = buffer.filter(|b| b.copied().is_some()) else {
++            *slot = None;
++            return;
++        };
++        // A batch can change the offset on every draw. Its first bind already
++        // covered the whole buffer, including the bytes preceding the offset.
++        if slot.as_ref().is_none_or(|old| old.id() != buffer.id()) {
++            used.buffer_read(buffer);
++            *slot = Some(buffer.clone_ref());
 +        }
 +    }
 +
 +    fn note_draw_writes(&self, used: &Used) {
-+        let (mut vm, mut fm) = self.write_masks;
-+        if (vm | fm) == 0 {
-+            return;
-+        }
-+        while vm != 0 {
-+            let slot = vm.trailing_zeros() as usize;
-+            vm &= vm - 1;
-+            if let Some(Some(b)) = self.vertex.get(slot) {
-+                used.buffer(b);
-+            }
-+        }
-+        while fm != 0 {
-+            let slot = fm.trailing_zeros() as usize;
-+            fm &= fm - 1;
-+            if let Some(Some(b)) = self.fragment.get(slot) {
-+                used.buffer(b);
++        for (slots, mut mask) in [
++            (&self.vertex, self.write_masks.0),
++            (&self.fragment, self.write_masks.1),
++        ] {
++            while mask != 0 {
++                let index = mask.trailing_zeros() as usize;
++                mask &= mask - 1;
++                if let Some(Some(buffer)) = slots.get(index) {
++                    used.buffer(buffer);
++                }
 +            }
 +        }
 +    }
@@ -242,7 +294,7 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
  }
  
  /// What an encoder set that the boot diagnostics read of a refused draw: the textures bound, the
-@@ -217,6 +281,7 @@ impl RtRenderEncoder {
+@@ -223,6 +283,7 @@ impl RtRenderEncoder {
                  pipeline: None,
                  seen: Seen::default(),
                  naming: Naming::new(kept.encoded(), names),
@@ -250,24 +302,131 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
              })),
              mark,
              kept,
-@@ -1090,11 +1155,15 @@ fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
- /// indirect or tessellation factor buffer's and a resource's declared for reading alone. Its
- /// textures are noted as they bind ([`Kept::used`]), its pass's attachments at its making
- /// ([`super::PassFields::note_copies`]).
+@@ -347,6 +408,7 @@ impl RtRenderEncoder {
+             rt: encoder,
+             pipeline,
+             seen,
++            copied_buffers,
+             ..
+         } = open;
+         let Some(e) = encoder.as_mut() else {
+@@ -680,12 +742,15 @@ impl RtRenderEncoder {
+             RenderCmd::SetRenderPipelineState { pipeline_state } => {
+                 let Some(state) = pipeline_state else {
+                     *pipeline = None;
++                    copied_buffers.write_masks = (0, 0);
+                     seen.state = None;
+                     return Ok(());
+                 };
+                 e.set_render_pipeline_state(state.rt())?;
+                 let id = state.id();
+                 if *pipeline != Some(id) {
++                    // The first copied buffer may be created after the pipeline was set.
++                    copied_buffers.write_masks = state.rt().writable_buffer_masks();
+                     self.kept.keep(id, || Box::new(state.clone_ref()));
+                     *pipeline = Some(id);
+                     seen.state = Some(state.clone_ref());
+@@ -716,12 +781,30 @@ impl RtRenderEncoder {
+                 buffer,
+                 offset,
+                 index,
+-            } => e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, small(index)?)?,
++            } => {
++                let index = small(index)?;
++                e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
++                CopiedBuffers::bind(
++                    &mut copied_buffers.vertex,
++                    index,
++                    buffer,
++                    self.kept.copies(),
++                );
++            }
+             RenderCmd::SetFragmentBuffer {
+                 buffer,
+                 offset,
+                 index,
+-            } => e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, small(index)?)?,
++            } => {
++                let index = small(index)?;
++                e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
++                CopiedBuffers::bind(
++                    &mut copied_buffers.fragment,
++                    index,
++                    buffer,
++                    self.kept.copies(),
++                );
++            }
+             RenderCmd::SetVertexBufferOffset { offset, index } => {
+                 e.set_vertex_buffer_offset(offset, small(index)?)?;
+             }
+@@ -741,6 +824,12 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
++                    CopiedBuffers::bind(
++                        &mut copied_buffers.vertex,
++                        index,
++                        *buffer,
++                        self.kept.copies(),
++                    );
+                 }
+             }
+             RenderCmd::SetVertexBuffersAttributeStrides {
+@@ -752,8 +841,18 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len(), strides.len()])?;
+                 let binds = buffers.iter().zip(offsets).zip(strides).zip(at);
+                 for (((buffer, &offset), &stride), index) in binds {
+-                    let buffer = buffer.map(|b| b.rt());
+-                    e.set_vertex_buffer_with_attribute_stride(buffer, offset, stride, index)?;
++                    e.set_vertex_buffer_with_attribute_stride(
++                        buffer.map(|b| b.rt()),
++                        offset,
++                        stride,
++                        index,
++                    )?;
++                    CopiedBuffers::bind(
++                        &mut copied_buffers.vertex,
++                        index,
++                        *buffer,
++                        self.kept.copies(),
++                    );
+                 }
+             }
+             RenderCmd::SetFragmentBuffers {
+@@ -764,6 +863,12 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
++                    CopiedBuffers::bind(
++                        &mut copied_buffers.fragment,
++                        index,
++                        *buffer,
++                        self.kept.copies(),
++                    );
+                 }
+             }
+             RenderCmd::SetFragmentTexture { texture, index } => {
+@@ -1108,12 +1213,13 @@ fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
+     }
+ }
+ 
+-/// Notes the copies `cmd` uses in `used` ([`Used`]): those the buffers it sets or draws from and
+-/// the heaps and resources it declares lie over, each in a use that can write it but an index,
+-/// indirect or tessellation factor buffer's and a resource's declared for reading alone. Its
+-/// textures are noted as they bind ([`Kept::used`]), its pass's attachments at its making
+-/// ([`super::PassFields::note_copies`]).
 -fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
-+fn note_copies(copied_buffers: &mut CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
++/// A shader binding reads the entire buffer, including bytes below its offset.
++/// A draw adds writes for the active pipeline's writable slots. Indirect command
++/// buffers can change pipelines, so all their bound slots may be written. The
++/// index, indirect and tessellation factor buffers are only read. Texture
++/// bindings go through [`Kept::used`], pass attachments through
++/// [`super::PassFields::note_copies`].
++fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
      if !super::copied::any() {
          return;
      }
-     match cmd {
-+        RenderCmd::SetRenderPipelineState { pipeline_state } => {
-+            copied_buffers.write_masks =
-+                pipeline_state.map_or((0, 0), |s| s.rt().writable_buffer_masks());
-+        }
-         RenderCmd::DrawIndexedPatchesIndirect {
-             patch_index_buffer,
-             control_point_index_buffer,
-@@ -1104,6 +1173,7 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+@@ -1127,6 +1233,7 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
              patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
              used.buffer_read(control_point_index_buffer);
              used.buffer_read(indirect_buffer);
@@ -275,7 +434,7 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
          }
          RenderCmd::DrawIndexedPatches {
              patch_index_buffer,
-@@ -1112,6 +1182,7 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+@@ -1135,6 +1242,7 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
          } => {
              patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
              used.buffer_read(control_point_index_buffer);
@@ -283,7 +442,7 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
          }
          RenderCmd::DrawIndexedPrimitivesIndirect {
              index_buffer,
-@@ -1120,6 +1191,7 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+@@ -1143,6 +1251,7 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
          } => {
              used.buffer_read(index_buffer);
              used.buffer_read(indirect_buffer);
@@ -291,7 +450,7 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
          }
          RenderCmd::DrawPatchesIndirect {
              patch_index_buffer,
-@@ -1128,16 +1200,25 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+@@ -1151,16 +1260,17 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
          } => {
              patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
              used.buffer_read(indirect_buffer);
@@ -300,27 +459,20 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
          RenderCmd::DrawPatches {
              patch_index_buffer: buffer,
              ..
-+        } => {
-+            buffer.iter().for_each(|b| used.buffer_read(b));
-+            copied_buffers.note_draw_writes(used);
-         }
+-        }
 -        | RenderCmd::SetTessellationFactorBuffer { buffer, .. } => {
-+        RenderCmd::SetTessellationFactorBuffer { buffer, .. } => {
++        } => {
              buffer.iter().for_each(|b| used.buffer_read(b));
++            copied_buffers.note_draw_writes(used);
          }
 -        RenderCmd::SetFragmentBuffer { buffer, .. } | RenderCmd::SetVertexBuffer { buffer, .. } => {
 -            buffer.iter().for_each(|b| used.buffer(b));
-+        RenderCmd::SetVertexBuffer { buffer, index, .. } => {
-+            CopiedBuffers::set_slot(&mut copied_buffers.vertex, *index, *buffer);
-+            buffer.iter().for_each(|b| used.buffer_read(b));
-+        }
-+        RenderCmd::SetFragmentBuffer { buffer, index, .. } => {
-+            CopiedBuffers::set_slot(&mut copied_buffers.fragment, *index, *buffer);
++        RenderCmd::SetTessellationFactorBuffer { buffer, .. } => {
 +            buffer.iter().for_each(|b| used.buffer_read(b));
          }
          RenderCmd::DrawIndexedPrimitives {
              index_buffer: buffer,
-@@ -1154,15 +1235,46 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+@@ -1177,15 +1287,27 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
          | RenderCmd::DrawPrimitivesIndirect {
              indirect_buffer: buffer,
              ..
@@ -351,29 +503,21 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
 +        | RenderCmd::DrawMeshThreadgroupsIndirect { .. }
 +        | RenderCmd::DrawMeshThreads { .. } => {
 +            copied_buffers.note_draw_writes(used);
-+        }
-+        RenderCmd::SetVertexBuffers { buffers, range, .. }
-+        | RenderCmd::SetVertexBuffersAttributeStrides { buffers, range, .. } => {
-+            for (i, buffer) in buffers.iter().enumerate() {
-+                let slot = range.location.saturating_add(i as u64);
-+                CopiedBuffers::set_slot(&mut copied_buffers.vertex, slot, *buffer);
-+                if let Some(b) = buffer {
-+                    used.buffer_read(b);
-+                }
-+            }
-+        }
-+        RenderCmd::SetFragmentBuffers { buffers, range, .. } => {
-+            for (i, buffer) in buffers.iter().enumerate() {
-+                let slot = range.location.saturating_add(i as u64);
-+                CopiedBuffers::set_slot(&mut copied_buffers.fragment, slot, *buffer);
-+                if let Some(b) = buffer {
-+                    used.buffer_read(b);
-+                }
-+            }
          }
          RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
              heaps.iter().flatten().for_each(|h| used.heap(h));
-@@ -1256,11 +1368,13 @@ impl RtObj<RtRenderEncoder> {
+@@ -1254,8 +1376,8 @@ impl RtObj<RtRenderEncoder> {
+     /// `draws` under one hold of the encoder, each draw's bind and draw rt's call in order, as
+     /// the commands one at a time would make them ([`RenderEncoder::encode_draws`]): each bound
+     /// buffer named for the command buffers in flight (`super::fault`), and the copy each lies
+-    /// over noted as it binds, a use that can write it, as a `setVertexBuffer:offset:atIndex:`
+-    /// notes it ([`note_copies`]). A refused bind or draw is reported once, as alone, and the
++    /// over read as it binds and marked for writeback as its pipeline requires on each
++    /// draw ([`note_copies`]). A refused bind or draw is reported once, as alone, and the
+     /// draws after it go one at a time. Answers recorded where rt recorded every bind and draw,
+     /// and refused where it refused any, as the commands one at a time answer. `None`, taking
+     /// none of them, where the recorder records (its tool path, off by default, records each call
+@@ -1279,11 +1401,13 @@ impl RtObj<RtRenderEncoder> {
              pipeline,
              seen,
              naming,
@@ -387,33 +531,37 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
          let mut last = None;
          let mut buffer = None;
          for (i, draw) in draws.iter().enumerate() {
-@@ -1271,7 +1385,13 @@ impl RtObj<RtRenderEncoder> {
+@@ -1294,12 +1418,16 @@ impl RtObj<RtRenderEncoder> {
              if key != last {
                  last = key;
                  buffer = draw.buffer.map(|b| b.rt());
 -                draw.buffer.iter().for_each(|b| used.buffer(b));
-+                if has_copies {
-+                    draw.buffer.iter().for_each(|b| used.buffer_read(b));
-+                }
-+            }
-+            if has_copies {
-+                CopiedBuffers::set_slot(&mut copied_buffers.vertex, draw.index, draw.buffer);
-+                copied_buffers.note_draw_writes(used);
              }
              let bound = small(draw.index).and_then(|index| {
                  encoder
-@@ -1319,9 +1439,9 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+                     .set_vertex_buffer(buffer, draw.offset, index)
+-                    .map_err(Stop::from)
++                    .map_err(Stop::from)?;
++                if has_copies {
++                    CopiedBuffers::bind(&mut copied_buffers.vertex, index, draw.buffer, used);
++                    copied_buffers.note_draw_writes(used);
++                }
++                Ok(())
+             });
+             // A refusal is reported once. After a refused bind, the draw still sees the
+             // encoder's existing binding, and only commands that have yet to run go to encode.
+@@ -1342,9 +1470,9 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
          let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
              let _ = on;
              let ending = matches!(cmd, RenderCmd::EndEncoding);
 -            note_copies(self.kept.copies(), &cmd);
              let held = self.open.lock();
              let mut open = held.borrow_mut();
-+            note_copies(&mut open.copied_buffers, self.kept.copies(), &cmd);
++            note_copies(&open.copied_buffers, self.kept.copies(), &cmd);
              if let Some(names) = open.naming.names() {
                  note_names(names, &cmd);
              }
-@@ -2170,6 +2290,245 @@ mod tests {
+@@ -2319,6 +2447,246 @@ mod tests {
          Ok(())
      }
  
@@ -565,8 +713,9 @@ index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..951e917a8fe62eff1642dc628df01517
 +            "binding at nonzero offset CHUNK must still sync preceding chunk 0"
 +        );
 +
-+        // 2. Simulate a GPU-side write in the device copy while host chunk 0 is unchanged.
-+        //    A read-only `plain` draw must skip `merge_back`, leaving host memory untouched.
++        // 2. The first CPU write through rt gives these chunks their bases. Its
++        //    bytes must stay in the copy until a writable draw merges them back.
++        super::super::copied::before_cpu_write_of_buffer(&buffer);
 +        let gpu_word = 0x5566_7788_u32.to_le_bytes();
 +        // SAFETY: `buffer` is idle and mapped.
 +        unsafe {

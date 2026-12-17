@@ -12,18 +12,19 @@ iDroid: c4c9bb0
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/render.rs | 36 +++++++++++++++++++++--
- 1 file changed, 34 insertions(+), 2 deletions(-)
+ crates/metal2vulkan-runtime/src/render.rs | 53 ++++++++++++++++++-----
+ 1 file changed, 43 insertions(+), 10 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index ff7dc9ef54d8512a3efb63e5b63b92d3131a3d85..5d347fd8168b06dd3495a9f9af8593a3ff671fed 100644
+index c6a1e3b439f54b8d71bacc612f2bf2014ad4439f..0e7a5225b71b1510d30b265f06b54d70724c87a5 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3065,12 +3065,37 @@ impl RenderCompiled {
-         if topology == vk::PrimitiveTopology::PATCH_LIST {
-             info = info.tessellation_state(&tessellation);
-         }
--        made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+@@ -3443,21 +3443,47 @@ impl RenderCompiled {
+                 vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+             ),
+         });
+-        if subset.is_empty() {
+-            return made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
 +        // What the driver is asked to compile, said where it fails, or for every pipeline where
 +        // the modules' words are kept (`M2V_DUMP_SPIRV`, a directory).
 +        let described = || {
@@ -45,21 +46,38 @@ index ff7dc9ef54d8512a3efb63e5b63b92d3131a3d85..5d347fd8168b06dd3495a9f9af8593a3
 +        if kept {
 +            eprintln!("metal2vulkan: pipeline: {}", described());
 +        }
-+        let made = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
-             // SAFETY: the modules, the layout and the cache are the device's; each module holds
-             // its constants fixed; the formats are the attachments' the translator maps for the
-             // device, for the features device creation enabled.
-             unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
--        })
-+        });
++        let made = if subset.is_empty() {
++            made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+                 // SAFETY: the modules, the layout and the cache are the device's; each module
+                 // holds its constants fixed; the formats are the attachments' the translator maps
+                 // for the device, for the features device creation enabled.
+                 unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+-            });
++            })
++        } else {
++            let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
++            let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
++            created_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
++                // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
++                // libraries (`Core::pipeline_libraries`), whose subset this is.
++                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++            })
++        };
 +        if made.is_err() {
 +            eprintln!("metal2vulkan: pipeline not made: {}", described());
-+        }
+         }
+-        let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+-        let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
+-        created_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+-            // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
+-            // libraries (`Core::pipeline_libraries`), whose subset this is.
+-            unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+-        })
 +        made
      }
  }
  
-@@ -3129,6 +3154,13 @@ fn stage_module(
+@@ -3516,6 +3542,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;

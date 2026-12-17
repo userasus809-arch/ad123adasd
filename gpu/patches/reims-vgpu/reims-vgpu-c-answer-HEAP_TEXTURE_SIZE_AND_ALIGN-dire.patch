@@ -8,6 +8,7 @@ Expose GraphicsDevice::heap_texture_size and rvg_graphics_device_heap_texture_si
 
 Upstream-Status: Pending
 Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Signed-off-by: weishu <twsxtd@gmail.com>
 ---
  crates/reims-vgpu-c/include/reims_vgpu.h  | 17 +++++
  crates/reims-vgpu-c/src/graphics.rs       | 45 ++++++++++++
@@ -16,10 +17,10 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  4 files changed, 174 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
-index 49d10aebf6ae6a4f515e543df62e931aa7bab466..92d292048cbc89798f133b3e27e3ddb56cdd1d67 100644
+index c08208bf5acab6ccb286bdb515bf2a11af0cf7ba..3d52d34f09f116afa4a9e452d2c4045f94aeb423 100644
 --- a/crates/reims-vgpu-c/include/reims_vgpu.h
 +++ b/crates/reims-vgpu-c/include/reims_vgpu.h
-@@ -1227,6 +1227,23 @@ RvgStatus rvg_graphics_device_snapshot_load(RvgGraphicsDevice *device,
+@@ -1300,6 +1300,23 @@ RvgStatus rvg_graphics_device_snapshot_load(RvgGraphicsDevice *device,
                                              const uint8_t *data,
                                              size_t len);
  
@@ -44,10 +45,10 @@ index 49d10aebf6ae6a4f515e543df62e931aa7bab466..92d292048cbc89798f133b3e27e3ddb5
  }  // extern "C"
  #endif  // __cplusplus
 diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
-index cfb172d95221b6f8500b6a9088d5f3c03afab292..3869ade94f5fe7befe92b719376188053c8078a7 100644
+index 3cbef25a311a15973dd4515d3bb7bdfc920ce474..6a3b1899aeaad2a86a2634c676ed950ee166b8a1 100644
 --- a/crates/reims-vgpu-c/src/graphics.rs
 +++ b/crates/reims-vgpu-c/src/graphics.rs
-@@ -1571,5 +1571,50 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
+@@ -1663,5 +1663,50 @@ pub unsafe extern "C" fn rvg_graphics_device_snapshot_load(
      })
  }
  
@@ -99,10 +100,10 @@ index cfb172d95221b6f8500b6a9088d5f3c03afab292..3869ade94f5fe7befe92b71937618805
  #[cfg(test)]
  mod tests;
 diff --git a/crates/reims-vgpu-c/src/graphics/tests.rs b/crates/reims-vgpu-c/src/graphics/tests.rs
-index fed51a4fe0cd5c275b693f8d4be735d07d71f521..d110493960e634be1a791076b68d8f7e21c9a538 100644
+index e15514ef445a165f9b34a705c2f4402b51635039..56c7b24016f0df0aeb0761f1454a485ab35dc9e5 100644
 --- a/crates/reims-vgpu-c/src/graphics/tests.rs
 +++ b/crates/reims-vgpu-c/src/graphics/tests.rs
-@@ -1120,3 +1120,93 @@ fn a_stop_request_is_asked_only_of_a_guest_that_took_it() {
+@@ -1213,3 +1213,93 @@ fn a_stop_request_is_asked_only_of_a_guest_that_took_it() {
          rvg_graphics_device_release(device);
      }
  }
@@ -197,10 +198,10 @@ index fed51a4fe0cd5c275b693f8d4be735d07d71f521..d110493960e634be1a791076b68d8f7e
 +    }
 +}
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 2579337dac3af427f1c5a9b40603b40e7a4a206b..1f5c762529ab329dd2b71c79a44ab325cd7e388c 100644
+index 859523d9e58e1f897a719bb49e37acdaa15a9671..ff25047239e98a3f27a1e5f423202bd6b555d5a0 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -115,7 +115,7 @@ use reims_vgpu_graphics::wire::{
+@@ -118,7 +118,7 @@ use reims_vgpu_graphics::wire::{
      RgfxHeapOverPages, RgfxIcbState, RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun,
      RgfxPipelineAnswersQuery, RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake,
      RgfxRateMapAnswer, RgfxRateMapState, RgfxSamplerState, RgfxScheduledAsk, RgfxSharedEventName,
@@ -209,7 +210,7 @@ index 2579337dac3af427f1c5a9b40603b40e7a4a206b..1f5c762529ab329dd2b71c79a44ab325
  };
  use reims_vgpu_graphics::{
      CompleteAnswer, CompletionPoster, CursorImage, DoorbellAt, Host, Mode, PoolAnswer,
-@@ -1539,6 +1539,27 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+@@ -1720,6 +1720,27 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
          self.pool.as_ref().map(Pool::range)
      }
  

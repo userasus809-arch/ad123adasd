@@ -43,7 +43,7 @@ index 51040331b5b90d2d9d25763ba675134b225a08e0..dc87c01a6670e77a686e2d7f4747b58d
 +    fn set_render_area_hint(&self, _hint: [u32; 4]) {}
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-index 0f92fda5a33c801faf7d563863bb2de4a76e3006..0e96294ea09955ea3b7398bd94747b7b9ef6de42 100644
+index 79463af1ad052546c3eb2d66d23469048ab5822b..11fb8473de4a2dc50678116042b4ec27867737fb 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 @@ -410,6 +410,8 @@ struct Pass {
@@ -83,10 +83,10 @@ index 0f92fda5a33c801faf7d563863bb2de4a76e3006..0e96294ea09955ea3b7398bd94747b7b
  
  /// `MTLRasterizationRateMapDescriptor`, unbuilt ([`Unbuilt::RateMap`]): no layer exists to set
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 88ac7d9602b0ae84dfe446dc1ae630213a17fcfd..ab15848b322e2654751c76d33e5a9204bb1c3f4a 100644
+index 3f454b246b4e2373757aa92a254ca7c789d4ef6b..48a993b0584c710f41f690b46d18368dffe0d3bc 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -4442,6 +4442,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -4539,6 +4539,9 @@ impl<P: Platform> GraphicsDecoder<P> {
                      }
                      built => built?,
                  };
@@ -96,7 +96,7 @@ index 88ac7d9602b0ae84dfe446dc1ae630213a17fcfd..ab15848b322e2654751c76d33e5a9204
                  // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
                  *encoder = Some(match cb.render_encoder(ON, &pass)? {
                      Some(enc) => {
-@@ -4811,6 +4814,59 @@ fn unknown_op(tag: u16) -> Raise {
+@@ -4949,6 +4952,59 @@ fn unknown_op(tag: u16) -> Raise {
      op_fault(format_args!("unknown op {tag:#06x}"))
  }
  
@@ -156,7 +156,7 @@ index 88ac7d9602b0ae84dfe446dc1ae630213a17fcfd..ab15848b322e2654751c76d33e5a9204
  /// The op at the start of `ops`: its tag, its body and its whole length, or `None` where its
  /// header is cut short, or its length is under the body's offset, no multiple of 8, or past the
  /// stream's end, a malformed op.
-@@ -15754,4 +15810,155 @@ mod tests {
+@@ -16627,4 +16683,155 @@ mod tests {
              assert!(taken.work && taken.predicates, "{tag:#x}");
          }
      }
@@ -164,11 +164,11 @@ index 88ac7d9602b0ae84dfe446dc1ae630213a17fcfd..ab15848b322e2654751c76d33e5a9204
 +    #[test]
 +    fn render_scissor_bounds_computes_union_and_bails_when_unbounded() {
 +        use reims_vgpu_graphics::ops::render::{
-+            RgfxOpDrawPrimitives, RgfxOpSetScissorRect, RgfxOpSetScissorRects, RgfxScissorRectElem,
 +            RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE, RGFX_OP_RENDER_DRAW_PRIMITIVES,
 +            RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER, RGFX_OP_RENDER_SET_COLOR_RESOLVE_TEXTURE,
 +            RGFX_OP_RENDER_SET_COLOR_STORE_ACTION, RGFX_OP_RENDER_SET_SCISSOR_RECT,
-+            RGFX_OP_RENDER_SET_SCISSOR_RECTS,
++            RGFX_OP_RENDER_SET_SCISSOR_RECTS, RgfxOpDrawPrimitives, RgfxOpSetScissorRect,
++            RgfxOpSetScissorRects, RgfxScissorRectElem,
 +        };
 +        let scissor = |x, y, width, height| {
 +            op(
@@ -313,7 +313,7 @@ index 88ac7d9602b0ae84dfe446dc1ae630213a17fcfd..ab15848b322e2654751c76d33e5a9204
 +    }
  }
 diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
-index c823303ea3d7fc216efb606a4f1528dd516b22da..73c47c420a62ff53a3bd45fca5b6ee17f4d16de0 100644
+index e5ddcb3b035032744541ea1185dabc4f80db85b8..3905822ee72b14b7a95a7876018b460ea8e63a3c 100644
 --- a/crates/reims-vgpu/src/graphics/decode/render.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/render.rs
 @@ -309,6 +309,71 @@ fn resolve_resources<'a, P: Platform>(

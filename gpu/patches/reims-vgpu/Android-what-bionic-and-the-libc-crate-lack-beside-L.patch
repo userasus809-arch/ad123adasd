@@ -3,25 +3,23 @@ From: weishu <twsxtd@gmail.com>
 Date: Wed, 9 Dec 2026 09:19:45 +0800
 Subject: [PATCH] Android: what bionic and the libc crate lack beside Linux's
 
-With `target_os = "android"` taking the Linux side everywhere (android-as-linux.py), three places
-still assume glibc:
-
-- the death tests' `struct sigaction` is glibc's; bionic's 64-bit one has the flags first and a
-  `sigset_t` of one word;
-- the libc crate declares neither `MAP_FIXED_NOREPLACE` nor `pthread_getname_np` for Android;
-  the tests that use them declare them themselves.
+Use bionic's 64-bit sigaction layout and libc::pthread_t in the test
+bindings. Supply MAP_FIXED_NOREPLACE and pthread_getname_np where the
+libc crate lacks the Android declarations. Its name for the normal
+scheduling policy on Android is SCHED_NORMAL.
 
 iDroid: c4c9bb0
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- .../src/core/testkit/death/sys/linux.rs       | 24 +++++++++++++++++--
- crates/reims-vgpu-vulkan/src/gpu/resource.rs  |  7 +++++-
- .../reims-vgpu-vulkan/src/os/linux/threads.rs | 13 ++++++++++
- 3 files changed, 41 insertions(+), 3 deletions(-)
+ .../src/core/testkit/death/sys/linux.rs       | 29 +++++++++++++++----
+ crates/reims-vgpu-vulkan/src/gpu/resource.rs  |  7 ++++-
+ .../reims-vgpu-vulkan/src/os/linux/hints.rs   |  7 ++++-
+ .../reims-vgpu-vulkan/src/os/linux/threads.rs | 13 +++++++++
+ 4 files changed, 49 insertions(+), 7 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
-index 7da4133fb29b0b223c162e7cb9a1de763abc04dc..d177163bcb6df0aa3f34da70e8e9e0ec7dcf66b2 100644
+index 7da4133fb29b0b223c162e7cb9a1de763abc04dc..9240e0fdc583678c7a4ade2d60054997d5865e1d 100644
 --- a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
 +++ b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
 @@ -36,21 +36,41 @@ pub union Handler {
@@ -68,6 +66,18 @@ index 7da4133fb29b0b223c162e7cb9a1de763abc04dc..d177163bcb6df0aa3f34da70e8e9e0ec
              flags,
              restorer: 0,
          }
+@@ -84,9 +104,8 @@ unsafe extern "C" {
+     pub safe fn getpagesize() -> c_int;
+     pub fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
+     pub safe fn raise(sig: c_int) -> c_int;
+-    /// `pthread_t` is an `unsigned long`, passed as a pointer-sized value.
+-    pub safe fn pthread_self() -> *mut c_void;
+-    pub fn pthread_getname_np(thread: *mut c_void, name: *mut c_char, len: usize) -> c_int;
++    pub safe fn pthread_self() -> libc::pthread_t;
++    pub fn pthread_getname_np(thread: libc::pthread_t, name: *mut c_char, len: usize) -> c_int;
+     pub safe fn _exit(status: c_int) -> !;
+     safe fn gettid() -> c_int;
+     fn sigaltstack(stack: *const StackT, old: *mut StackT) -> c_int;
 diff --git a/crates/reims-vgpu-vulkan/src/gpu/resource.rs b/crates/reims-vgpu-vulkan/src/gpu/resource.rs
 index cb17ca30964e2781c20ac87a623bd8112897e9b3..66679b96622972b6860f43695f992c99575c7b2b 100644
 --- a/crates/reims-vgpu-vulkan/src/gpu/resource.rs
@@ -93,6 +103,24 @@ index cb17ca30964e2781c20ac87a623bd8112897e9b3..66679b96622972b6860f43695f992c99
                          -1,
                          0,
                      )
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/hints.rs b/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
+index 82a32454ac65cc51194c5fbf55c8d0ed0e827680..d53773948788b13ee9a8630c6149315c73070b9b 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/hints.rs
+@@ -289,7 +289,12 @@ fn thread_class(name: &str) -> &str {
+ /// kernel reads them now, with `flags` added: the slice it reads back after.
+ fn set_slice(ns: u64, flags: u64) -> std::io::Result<u64> {
+     let mut request = read_slice()?;
+-    if ![libc::SCHED_OTHER, libc::SCHED_BATCH, libc::SCHED_IDLE]
++    // The Android libc bindings use Linux's name for the ordinary time-sharing policy.
++    #[cfg(target_os = "android")]
++    let normal = libc::SCHED_NORMAL;
++    #[cfg(not(target_os = "android"))]
++    let normal = libc::SCHED_OTHER;
++    if ![normal, libc::SCHED_BATCH, libc::SCHED_IDLE]
+         .iter()
+         .any(|fair| u32::try_from(*fair).is_ok_and(|fair| fair == request.sched_policy))
+     {
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 index 4a7af436e48a1b810b5f1980ae763120ae494ebf..af1ffe7bbcc2ccb72ab53910445404dc5be2c27e 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
