@@ -1803,7 +1803,8 @@ void* watch_main(void*) {
         uint32_t id = t.ring[t.ring_head];
         t.ring_head = (t.ring_head + 1) % kRing;
         Port& p = g->ports[id];
-        if (p.used && p.hook_task == g_task) {
+        // A queued port id can outlive the hook that posted it.
+        if (p.used && p.hook_task == g_task && p.hook_posted) {
           p.hook_posted = false;
           // A port whose receive right has left this task (in a message, or extracted by
           // another task) is not this task's kevent's to hear of.
