@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:45:46 +0000
+Subject: [PATCH] Runtime: share the render pass format key between pipeline
+ forms
+
+Build the owned format vector once per non-feedback content. Match the input form bit before comparing the attachment key. Keep both compatibility lookups in order and keep a separate cache entry and weak reference per form.
+
+Against Next #145 at 187f186e. A 13-call warm fixture with one color makes 13 fewer allocations and skips 13 key comparisons. No device timing claim.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: 8ba87d16667019b4196dcbab583378b16e1d263c (FengQiuFQ/MapleDroid-Next#149)
+---
+ crates/metal2vulkan-runtime/src/render.rs      | 5 +++--
+ crates/metal2vulkan-runtime/src/render_pass.rs | 2 +-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..453e2a82a7a1edee0901d23007a3a72ce578bf2d 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2684,8 +2684,9 @@ impl RenderCompiled {
+                 return Ok((None, None));
+             }
+             let passes = &core.render_passes;
+-            let pass = passes.compat(core, &fixed.form(), true)?;
+-            let bare_pass = passes.compat(core, &fixed.form(), false)?;
++            let form = fixed.form();
++            let pass = passes.compat(core, &form, true)?;
++            let bare_pass = passes.compat(core, &form, false)?;
+             let twin = words.is_some();
+             let bare = match (draws.inputs, bare) {
+                 (true, None) => {
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 92256fcb157161d5eeffc639dca91153ddbd62f8..f06f1444dc8f8d5c99b3b4416b5d5a51a9c6b2c8 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -636,7 +636,7 @@ impl RenderPasses {
+     ) -> Result<Arc<Object>, Error> {
+         let mut compat = lock(&self.compat);
+         if let Some(held) = (compat.iter())
+-            .find(|c| c.form == *form && c.inputs == inputs)
++            .find(|c| c.inputs == inputs && c.form == *form)
+             .and_then(|c| c.object.upgrade())
+         {
+             return Ok(held);
