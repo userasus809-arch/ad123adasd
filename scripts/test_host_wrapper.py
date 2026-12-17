@@ -70,6 +70,7 @@ EXPECTED_HOST_ORDER = [
     "clipboardrestoretest",
     "coalitionpolicytest",
     "systemeventtest",
+    "workqueue_pending",
     "workqtest",
     "locktest",
 ]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "threads.h"
+#include "workqueue_pending.h"
 
 #include <linux/futex.h>
 #include <pthread.h>
@@ -135,13 +136,6 @@ void* host_thread_main(void* arg) {
 constexpr uint64_t kWqStackSize = 512 * 1024;
 constexpr uint64_t kPthreadTOffset = 12 * 1024;
 
-struct Request {
-  uint32_t upcall_flags;  // priority and overcommit bits; KEVENT for event delivery
-  uint64_t wl_id = 0;     // WORKLOOP: the workloop to serve
-};
-constexpr uint32_t kFlagWorkloop = 0x00400000;  // WQ_FLAG_THREAD_WORKLOOP
-constexpr uint32_t kFlagKevent = 0x00080000;
-constexpr uint32_t kFlagManager = 0x00100000;  // WQ_FLAG_THREAD_EVENT_MANAGER
 constexpr uint64_t kKeventListLen = 16, kKevSize = 72, kKeventDataSize = 32 * 1024;
 std::atomic<bool> g_kevent_requested[2];  // [0] normal, [1] manager
 std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
@@ -195,9 +189,8 @@ constexpr int kMaxConstrained = 64;
 constexpr int kMaxThreads = 512;  // WORKQUEUE_MAXTHREADS
 int g_constrained = 0;
 std::atomic<int> g_active_constrained{0};
-constexpr int kMaxPending = 1024;
-Request g_pending[kMaxPending];
-int g_npending = 0;
+constinit PendingRequests g_pending{};
+constinit EventOverflow<kevent::kMaxKqs> g_event_overflow{};
 std::atomic<int> g_npending_atomic{0};
 
 int max_active_constrained() {
@@ -208,15 +201,26 @@ int max_active_constrained() {
   return cap;
 }
 
-bool is_constrained(const Request& rq) {
-  return !(rq.upcall_flags & (0x00010000 /*OVERCOMMIT*/ | kFlagKevent | kFlagWorkloop | kFlagManager));
+// Under g_wq_lock. BlockingGuard also needs to see deferred event work.
+void publish_pending() {
+  g_npending_atomic.store(g_pending.size() + g_event_overflow.size(), std::memory_order_seq_cst);
+}
+
+bool take_pending(Request& rq) {
+  if (!g_pending.size() && !g_event_overflow.size()) return false;
+  const bool allow = g_constrained < kMaxConstrained &&
+                     g_active_constrained.load(std::memory_order_seq_cst) < max_active_constrained();
+  const bool found = g_event_overflow.pop(g_pending, allow, rq, g_kevent_requested);
+  // A stale event reservation can be consumed even if no request is returned.
+  publish_pending();
+  return found;
 }
 
 uint32_t upcall_from_priority(uint64_t pp) {
   uint32_t qos_bits = static_cast<uint32_t>((pp >> 8) & 0x3fff);
   uint32_t qos = qos_bits ? static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1 : 4;  // default
   uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (qos & 0xfff);
-  if (pp & 0x80000000ull) f |= 0x00010000;  // OVERCOMMIT
+  if (pp & 0x80000000ull) f |= kFlagOvercommit;
   // The cooperative pool (Swift concurrency): the worker must come up marked as such,
   // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
   if (pp & 0x08000000ull) f |= 0x01000000;  // _PTHREAD_PRIORITY_COOPERATIVE_FLAG -> WQ_FLAG_THREAD_COOPERATIVE
@@ -320,18 +324,17 @@ Worker* new_worker() {
 // Called with g_wq_lock held: hands the request to an idle worker (queued into `batch` to
 // wake after unlock) or starts a new worker thread.
 void start_worker(const Request& rq, WakeBatch* batch) {
-  const bool constrained = is_constrained(rq);
+  const bool constrained = rq.constrained();
   const int max_act = max_active_constrained();
   if (constrained && (g_constrained >= kMaxConstrained ||
                       g_active_constrained.load(std::memory_order_seq_cst) >= max_act)) {
-    if (g_npending < kMaxPending) {
-      g_pending[g_npending++] = rq;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
+    if (g_pending.push(rq)) {
+      publish_pending();
       // Dekker re-check against BlockingGuard's lock-free decrement of g_active_constrained.
       if (g_constrained < kMaxConstrained &&
           g_active_constrained.load(std::memory_order_seq_cst) < max_act) {
-        --g_npending;
-        g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
+        g_pending.undo_constrained_push();
+        publish_pending();
       } else {
         return;
       }
@@ -341,10 +344,10 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     }
   }
   if (!g_idle && g_nworkers >= kMaxThreads) {
-    if (g_npending < kMaxPending) {
-      g_pending[g_npending++] = rq;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
-    }
+    if (g_event_overflow.push(g_pending, rq))
+      publish_pending();
+    else if (rq.upcall_flags & kFlagKevent)
+      logf("ikernel: workqueue: unexpected duplicate event reservation");
     return;
   }
   if (constrained) {
@@ -445,17 +448,9 @@ void park_until_request(Worker* w) {
       w->constrained = false;
       w->blocked = false;
     }
-    const int max_act = max_active_constrained();
     // A waiting request this thread may run: take it instead of parking.
-    for (int i = 0; i < g_npending; ++i) {
-      bool c = is_constrained(g_pending[i]);
-      if (c && (g_constrained >= kMaxConstrained ||
-                g_active_constrained.load(std::memory_order_seq_cst) >= max_act))
-        continue;
-      w->req = g_pending[i];
-      for (int k = i + 1; k < g_npending; ++k) g_pending[k - 1] = g_pending[k];
-      --g_npending;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
+    if (take_pending(w->req)) {
+      const bool c = w->req.constrained();
       if (c) {
         ++g_constrained;
         g_active_constrained.fetch_add(1, std::memory_order_seq_cst);
@@ -479,23 +474,12 @@ void wake_pending_after_block() {
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
-    const int max_act = max_active_constrained();
     if (!g_idle && g_nworkers >= kMaxThreads) {
       errno = saved_errno;
       return;
     }
-    for (int i = 0; i < g_npending; ++i) {
-      bool c = is_constrained(g_pending[i]);
-      if (c && (g_constrained >= kMaxConstrained ||
-                g_active_constrained.load(std::memory_order_seq_cst) >= max_act))
-        continue;
-      Request rq = g_pending[i];
-      for (int k = i + 1; k < g_npending; ++k) g_pending[k - 1] = g_pending[k];
-      --g_npending;
-      g_npending_atomic.store(g_npending, std::memory_order_seq_cst);
-      start_worker(rq, &batch);
-      break;
-    }
+    Request rq;
+    if (take_pending(rq)) start_worker(rq, &batch);
   }
   batch.flush();
   errno = saved_errno;
@@ -621,7 +605,8 @@ void reset_after_fork() {
   g_nworkers = 0;
   g_constrained = 0;
   g_active_constrained.store(0, std::memory_order_relaxed);
-  g_npending = 0;
+  g_pending.clear();
+  g_event_overflow.clear();
   g_npending_atomic.store(0, std::memory_order_relaxed);
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
@@ -635,12 +620,14 @@ void kill_others() {
 
 void kevent_request(bool manager) {
   if (manager && g_manager_busy.load()) return;  // the busy manager collects on return
-  bool expected = false;
-  if (!g_kevent_requested[manager].compare_exchange_strong(expected, true)) return;
-  ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
+  if (g_kevent_requested[manager].load()) return;
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
+    // Publish the reservation and enqueue together: a returning worker
+    // must not spend a new reservation on an old slot mid-enqueue.
+    if (g_kevent_requested[manager].exchange(true)) return;
+    ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
     // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
     start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
                                  : (0x00040000 | 0x00004000 | 4 | kFlagKevent)},
