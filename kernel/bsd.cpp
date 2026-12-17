@@ -2430,16 +2430,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
+      const uint64_t mode = n == B_access ? a[1] : a[2];
+      struct stat st;
+      bool have_st = false;
+      int e;
+      if (n == B_access) {
+        if (!a[0]) return Sys::fail(d::EFAULT_);
+        e = mode == F_OK ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
+                         : path::resolve(gstr(a[0]), true, hp);
+      } else {
+        e = at_path(static_cast<int64_t>(a[0]), a[1], true, hp,
+                    mode == F_OK ? &st : nullptr, mode == F_OK ? &have_st : nullptr);
+      }
       if (e) return Sys::fail(e);
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
-      int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+      int amode = static_cast<int>(mode) & 7;
       if (!strcmp(hp, torch::kDevice)) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
+      // Resolution alone can succeed for a missing path. Only a final stat proves existence.
+      if (mode == F_OK && have_st) return Sys::ok();
       if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
       int r = access_guest(hp, amode, use_eff);

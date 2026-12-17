@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/attr.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -36,6 +37,8 @@ static int set_at(const char* name, attrgroup_t common, void* buf, size_t size, 
 // What a user who owns nothing here is refused, and the one thing it is not.
 static void as_another_user(void) {
   CHECK(setgid(501) == 0 && setuid(501) == 0);
+  CHECK(faccessat(g_dir, "link", F_OK, 0) == 0);
+  CHECK(faccessat(g_dir, "link", W_OK, AT_EACCESS) == -1 && errno == EACCES);
   struct timespec ts[2] = {{1700001000, 0}, {1700001100, 0}};
   uint32_t word = 0600;
   // Times of its choosing are the owner's to set; the current time whoever may write.
@@ -95,6 +98,16 @@ int main(void) {
   CHECK(fd >= 0);
   CHECK(futimens(fd, ts) == 0);
   CHECK(symlinkat("roots", g_dir, "link") == 0);
+  // A relative lookup needs its dirfd. An absolute name ignores it.
+  CHECK(access(dir, F_OK) == 0);
+  CHECK(faccessat(g_dir, "roots", F_OK, 0) == 0);
+  CHECK(faccessat(-1, dir, F_OK, 0) == 0);
+  CHECK(faccessat(-1, "roots", F_OK, 0) == -1 && errno == EBADF);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  CHECK(syscall(SYS_access, NULL, F_OK) == -1 && errno == EFAULT);
+  CHECK(syscall(SYS_faccessat, -1, NULL, F_OK, 0) == -1 && errno == EFAULT);
+#pragma clang diagnostic pop
   struct timespec lts[2] = {{1700000300, 1}, {1700000400, 2}};
   CHECK(utimensat(g_dir, "link", lts, AT_SYMLINK_NOFOLLOW) == 0);
   CHECK(fstatat(g_dir, "link", &st, AT_SYMLINK_NOFOLLOW) == 0);
@@ -163,8 +176,9 @@ int main(void) {
   unlinkat(g_dir, "mine", 0);
   unlinkat(g_dir, "theirs", 0);
   unlinkat(g_dir, "writable", 0);
+  CHECK(unlinkat(g_dir, "roots", 0) == 0);
+  CHECK(faccessat(g_dir, "link", F_OK, 0) == -1 && errno == ENOENT);
   unlinkat(g_dir, "link", 0);
-  unlinkat(g_dir, "roots", 0);
   unlinkat(g_dir, "made", AT_REMOVEDIR);
   close(g_dir);
   rmdir(dir);
