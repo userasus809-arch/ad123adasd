@@ -42,6 +42,8 @@ EXPECTED_HOST_ORDER = [
     "sysctltest",
     "framehinttest",
     "frametracetest",
+    "framepacetest",
+    "swapimagestest",
     "peerwatchtest",
     "keventidletest",
     "signalkevtest",
