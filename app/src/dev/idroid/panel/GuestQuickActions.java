@@ -202,7 +202,9 @@ final class GuestQuickActions {
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
         bottom.addView(new HoldPower(), cell());
-        button(row(box), R.drawable.nav_kill, R.string.nav_kill, this::killIos);
+        LinearLayout last = row(box);
+        button(last, R.drawable.nav_screenshot, R.string.nav_screenshot, this::screenshot);
+        button(last, R.drawable.nav_kill, R.string.nav_kill, this::killIos);
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(box);
         dialog.setContentView(scroll);
@@ -212,6 +214,12 @@ final class GuestQuickActions {
         w.setLayout(dp(220), android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         dialog.show();
         updateButton();
+    }
+
+    /** Closes the menu first, so it is not in the picture, then takes the iOS screenshot. */
+    private void screenshot() {
+        close();
+        panel.postDelayed(panel::screenshot, 400);
     }
 
     /** Shuts iOS down and ends the app process, so the person is back in Android with no iDroid memory kept. */

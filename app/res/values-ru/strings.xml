@@ -366,4 +366,5 @@
     <string name="running_title">iOS работает</string>
     <string name="running_text">Продолжает работать в фоне, чтобы уведомления и таймеры не прерывались.</string>
     <string name="nav_kill">Выйти из iOS</string>
+    <string name="nav_screenshot">Скриншот</string>
 </resources>

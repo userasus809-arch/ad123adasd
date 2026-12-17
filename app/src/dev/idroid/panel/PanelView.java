@@ -2055,6 +2055,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // Use a pointer outside Android's ID range so cancelTouches() also releases this swipe.
     private int switcherPointer = 32;
 
+    /** An iOS screenshot: the same power + volume up chord the two volume buttons make. */
+    void screenshot() {
+        if (!showsIos()) return;
+        PanelLink first;
+        synchronized (lock) { first = link; }
+        if (first == null) return;
+        first.keyPair(PanelLink.PAGE_CONSUMER, VolumeKeys.POWER, true, VolumeKeys.VOLUME_UP, true);
+        postDelayed(() -> {
+            PanelLink second;
+            synchronized (lock) { second = link; }
+            if (second != null)
+                second.keyPair(PanelLink.PAGE_CONSUMER, VolumeKeys.VOLUME_UP, false, VolumeKeys.POWER, false);
+        }, 120);
+    }
+
     void appSwitcher() {
         if (!showsIos()) return;
         for (int pointer : pointerOfFinger) if (pointer != -1) return;
