@@ -9,6 +9,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <pthread.h>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -381,8 +382,23 @@ constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 // Whether this process's program may read net.idroid.location: its signature carries
 // sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
 bool location_reader() {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
   static char checked[sizeof g_exe_path];
   static bool allowed;
+  static bool atfork_registered = []() {
+    pthread_atfork(nullptr, nullptr, []() {
+      pthread_mutex_init(&mu, nullptr);
+      checked[0] = 0;
+      allowed = false;
+    });
+    return true;
+  }();
+  (void)atfork_registered;
+  pthread_mutex_lock(&mu);
+  struct Unlock {
+    pthread_mutex_t* m;
+    ~Unlock() { pthread_mutex_unlock(m); }
+  } guard{&mu};
   if (strcmp(checked, g_exe_path) != 0) {
     char value[8];
     allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
