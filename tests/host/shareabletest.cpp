@@ -315,6 +315,35 @@ int main() {
     vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, false);
   }
 
+  // Limit reset_keeping's MAP_FIXED calls to our own reservation. The first
+  // gap spans several bitmap words and only its last two pages are marked.
+  constexpr uint64_t base = vm::kAllocHint;
+  constexpr uint64_t size = 132 * vm::kPage;
+  void* area = mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (area == reinterpret_cast<void*>(base)) {
+    const vm::Range kept[] = {{vm::kGuestLo, base + vm::kPage},
+                              {base + 129 * vm::kPage, base + 130 * vm::kPage},
+                              {base + size, vm::guest_hi()}};
+    auto* data = static_cast<volatile uint8_t*>(area);
+    for (int i : {0, 1, 129, 130}) data[i * vm::kPage] = 7;
+    vm::mark(base + 127 * vm::kPage, 2 * vm::kPage, true);
+    vm::reset_keeping(kept, 3);
+    check(vm::is_free(base + vm::kPage, 128 * vm::kPage) &&
+              !vm::is_free(base + 129 * vm::kPage, vm::kPage) &&
+              !vm::is_free(vm::kNestingStart, vm::kPage),
+          "exec clears the sparse gap through its last bit and retains kept pages");
+    check(mprotect(area, size, PROT_READ) == 0 && data[0] == 7 && data[vm::kPage] == 0 &&
+              data[129 * vm::kPage] == 7 && data[130 * vm::kPage] == 7,
+          "exec replaces the entire occupied gap but leaves an empty gap alone");
+    check(vm::mapped_bytes() == vm::guest_hi() - vm::kGuestLo -
+              (vm::kNestingEnd - vm::kNestingStart) - 130 * vm::kPage,
+          "exec accounts kept pages once");
+  } else {
+    check(false, "reserve test guest pages for exec reset");
+  }
+  if (area != MAP_FAILED) munmap(area, size);
+
   printf("shareabletest: %s\n", g_fails ? "FAILED" : "all ok");
   return g_fails ? 1 : 0;
 }

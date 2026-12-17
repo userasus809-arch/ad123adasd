@@ -64,27 +64,6 @@ bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   return lo < n && g_ro_ranges[lo].lo < end;
 }
 
-bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
-  if (hi_addr <= lo_addr) return false;
-  uint64_t p = (lo_addr - kGuestLo) / kPage;
-  uint64_t end = (hi_addr - kGuestLo) / kPage;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    return (g_bits[w] & mask) != 0;
-  }
-  if (p & 63) {
-    if (g_bits[w] & (~0ull << (p & 63))) return true;
-    ++w;
-  }
-  for (; w < w_end; ++w)
-    if (g_bits[w]) return true;
-  if (end & 63) {
-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
-  }
-  return false;
-}
-
 struct Guard {
   Hold h{g_lock};
 };
@@ -190,6 +169,7 @@ void reserve_all() {
 
 void reset() {
   memobj::reset_local();
+  Guard bitmap;
   mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
@@ -197,7 +177,6 @@ void reset() {
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  new (&g_lock) Lock();
   g_reclaim = {};
   new (&g_reclaim_lock) Lock();
   memobj::bump_maps_gen();
@@ -205,27 +184,25 @@ void reset() {
 
 void reset_keeping(const Range* kept, int nkept) {
   memobj::reset_local();
+  Guard bitmap;
+  // Preserve each first-hit observation through remapping and bitmap updates.
+  auto reset_gap = [](uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
+    const uint64_t first = first_used_in_range((lo - kGuestLo) / kPage, (hi - lo) / kPage);
+    if (first == UINT64_MAX) return;
+    // Replace the entire gap as before. The bitmap scan proved the prefix clear.
+    mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE,
+         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    clear_outside_nesting(kGuestLo + first * kPage, hi);
+  };
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
-    if (kept[i].lo > cur) {
-      if (any_used(cur, kept[i].lo)) {
-        mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-      }
-      clear_outside_nesting(cur, kept[i].lo);
-    }
+    reset_gap(cur, kept[i].lo);
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
-  if (cur < g_guest_hi) {
-    if (any_used(cur, g_guest_hi)) {
-      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
-           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-    }
-    clear_outside_nesting(cur, g_guest_hi);
-  }
+  reset_gap(cur, g_guest_hi);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  new (&g_lock) Lock();
   g_reclaim = {};
   new (&g_reclaim_lock) Lock();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
