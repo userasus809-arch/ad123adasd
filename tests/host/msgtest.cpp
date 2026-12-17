@@ -574,14 +574,24 @@ int main() {
             "handle kobject mod_refs(-1) restores namespace inuse");
 
       // Exceed kMaxPorts (65,536) independently for each object type.
-      bool churn_ok = true;
+      bool churn_ok = true, saw_last = false;
       for (int i = 0; i < 66000; ++i) {
         uint32_t p = ipc::kobject_port(kind, static_cast<uint64_t>(i));
+        if (p == 0xffff03u) {
+          // A second send right must find the last name, even at allocator wrap.
+          saw_last = true;
+          int task = ipc::current_task();
+          uint32_t copy = 0;
+          check(!ipc::registered_set(task, 0, p) && !ipc::registered_get(task, 0, &copy) && copy == p,
+                "reverse lookup preserves the highest name index");
+          check(!ipc::registered_set(task, 0, 0) && !ipc::port_deallocate(copy), "release copied send right");
+        }
         if (!p || ipc::port_deallocate(p) != 0) {
           churn_ok = false;
           break;
         }
       }
+      check(saw_last, "name allocator reached index 0xffff");
       check(churn_ok, "66000 independent alloc+dealloc cycles without exhausting ports");
       check(ipc::port_space_basic_info(ipc::current_task(), tsz, inuse_after) &&
                 inuse_after == inuse_before,
