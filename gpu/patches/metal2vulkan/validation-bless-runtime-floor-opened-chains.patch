@@ -5,6 +5,7 @@ Subject: [PATCH] validation: bless runtime floor opened chains
 
 Co-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>
 Agent-Logs-Url: https://github.com/copilot/tasks/ff1477ef-74c5-48e6-920a-42eade7d67cc
+Upstream-Status: Pending
 ---
  .../src/candidate/platform/enables/opened_chains.txt          | 4 ++--
  1 file changed, 2 insertions(+), 2 deletions(-)
