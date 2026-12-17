@@ -199,6 +199,8 @@ auto& g_wl_hash = g_t->wl_hash;
 int g_wl_tombstones;
 Lock g_lock;
 int g_workq_kq = -1;
+// Under g_lock: invalidate a drained snapshot across unlocked Mach lookups.
+uint64_t g_workq_revision;
 
 // Collects futex wakes under g_lock and flushes them after g_lock is released so woken
 // threads don't immediately contend on g_lock.
@@ -385,6 +387,7 @@ void activate(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
   k.active = true;
+  if (k.kq == g_workq_kq) ++g_workq_revision;
   k.activations++;
   if (!k.enabled) return;
   Kq& q = g_kqs[k.kq];
@@ -1047,6 +1050,7 @@ void record(char what, int kq, const Kev& k, int err = 0) {
 
 // Applies one change; returns 0 or a Darwin errno.
 int apply(int kq, const Kev& c) {
+  if (kq == g_workq_kq) ++g_workq_revision;
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
@@ -1498,7 +1502,8 @@ void try_reclaim_closed_kq(int kq) {
 }
 
 int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom, bool stack_data,
-            int manager = -1) {
+            int manager = -1, bool* drained = nullptr, bool defer_workloop = false) {
+  const uint64_t revision = g_workq_revision;
   int cands[128];
   int nc = 0;
   int n = 0;
@@ -1518,6 +1523,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
       int i = cur - 1;
       Knote& k = g_knotes[i];
       if (!k.enabled || !k.active || k.busy) continue;
+      if (defer_workloop && k.kev.filter == EVFILT_WORKLOOP) continue;
       if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
       cands[nc++] = i;
     }
@@ -1526,11 +1532,13 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
       int i = cands[ci];
       Knote& k = g_knotes[i];
       if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
+      if (defer_workloop && k.kev.filter == EVFILT_WORKLOOP) continue;
       if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
       // Busy while produced: produce may drop g_lock (to receive a message), and the knote
       // must not be delivered twice or deleted under it.
       k.busy = true;
       bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+      if (kq == g_workq_kq && k.enabled && k.active) ++g_workq_revision;
       g_knotes[i].busy = false;
       if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
       else if (!g_knotes[i].used || g_knotes[i].dying || !g_knotes[i].enabled || !g_knotes[i].active)
@@ -1546,6 +1554,9 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
     }
     again = n == 0 && nc == 128 && progress > 0;
   } while (again);
+  // Retain the upstream multi-batch progress loop. Only a complete, stable
+  // final batch can prove there is no remaining deliverable work.
+  if (drained) *drained = kq == g_workq_kq && nc <= max && nc < 128 && revision == g_workq_revision;
   return n;
 }
 
@@ -1926,19 +1937,11 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   q.servicer = thread;
   // Owned by another thread: its thread request waits for the owner (XNU binds no
   // servicer then); other events still go to this thread.
-  int held[64], nheld = 0;
-  if (q.owner && q.owner != thread) {
-    for (uint16_t cur = q.knote_head; cur && nheld < 64; cur = g_knotes[cur - 1].kq_next) {
-      int j = cur - 1;
-      Knote& k = g_knotes[j];
-      if (k.enabled && k.kev.filter == EVFILT_WORKLOOP) {
-        k.enabled = false;
-        held[nheld++] = j;
-      }
-    }
-  }
-  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true);
-  for (int j = 0; j < nheld; ++j) g_knotes[held[j]].enabled = true;
+  // Filter these requests during collection instead of disabling slots and
+  // restoring by index after a Mach lookup may have let that slot be reused.
+  const bool defer_workloop = q.owner && q.owner != thread;
+  int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true,
+                         -1, nullptr, defer_workloop);
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
   if (q.servicing) arm_wl_watchdog();
@@ -2505,8 +2508,9 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   }
   uint64_t top = data_buf + data_size;
   Kev evs[16];
-  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
-  if (pending) *pending = workq_pending_locked(manager);
+  bool drained;
+  int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0, &drained);
+  if (pending) *pending = !drained && workq_pending_locked(manager);
   memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
   for (int i = 0; i < n; ++i)
     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
