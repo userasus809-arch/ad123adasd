@@ -16,6 +16,7 @@ TEST_HOST_SH = REPO_ROOT / "scripts" / "test-host.sh"
 
 EXPECTED_HOST_ORDER = [
     "machotest",
+    "loaderheadertest",
     "pathtest",
     "credtest",
     "proccredtest",
