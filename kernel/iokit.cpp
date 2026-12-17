@@ -207,6 +207,17 @@ class BinParser {
     return one(out, &end);
   }
 
+  // fwprep writes registry.bin as a tree. Avoid copying every subtree into
+  // the object table in each process. Replay a referencing file with the
+  // normal decoder, including its original object numbering.
+  bool parse_registry(Value* out) {
+    save_objects_ = false;
+    if (parse(out)) return true;
+    if (!saw_reference_) return false;
+    *out = {};
+    return BinParser(p_, n_).parse(out);
+  }
+
  private:
   bool word(uint32_t* w) {
     if (pos_ + 4 > n_) return false;
@@ -221,7 +232,7 @@ class BinParser {
     *end = key & 0x80000000u;
     size_t padded = (len + 3) & ~3u;
     size_t my_index = objs_.size();
-    objs_.emplace_back();
+    if (save_objects_) objs_.emplace_back();
     switch (type) {
       case 0x01000000: case 0x02000000: case 0x03000000: {
         v->t = type == 0x01000000 ? Value::kDict : type == 0x02000000 ? Value::kArray : Value::kSet;
@@ -269,6 +280,10 @@ class BinParser {
         v->b = len != 0;
         break;
       case 0x0C000000:  // reference to an earlier object
+        if (!save_objects_) {
+          saw_reference_ = true;
+          return false;
+        }
         if (len >= my_index) return false;
         *v = objs_[len];
         objs_.pop_back();
@@ -276,11 +291,13 @@ class BinParser {
       default:
         return false;
     }
-    objs_[my_index] = *v;
+    if (save_objects_) objs_[my_index] = *v;
     return true;
   }
   const uint8_t* p_;
   size_t n_, pos_ = 0;
+  bool save_objects_ = true;
+  bool saw_reference_ = false;
   std::vector<Value> objs_;
 };
 
@@ -1130,10 +1147,19 @@ void load() {
   std::vector<uint8_t> buf;
   uint8_t tmp[65536];
   ssize_t r;
-  while ((r = read(fd, tmp, sizeof tmp)) > 0) buf.insert(buf.end(), tmp, tmp + r);
+  while ((r = read(fd, tmp, sizeof tmp)) > 0) {
+    // Avoid repeatedly copying a multi-chunk registry. Bound the size hint,
+    // not the input: short reads and changes to the file still follow read().
+    if (buf.empty() && r == sizeof tmp) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > r && st.st_size <= (4 << 20))
+        buf.reserve(st.st_size);
+    }
+    buf.insert(buf.end(), tmp, tmp + r);
+  }
   close(fd);
   Value root;
-  if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
+  if (!BinParser(buf.data(), buf.size()).parse_registry(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
   if (identity::display_scale() != 3) {
