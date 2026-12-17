@@ -6,16 +6,22 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.os.Build;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -28,29 +34,182 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
- * Publishes active IPv4 prefixes, next-hop gateways, and DNS servers across both the underlying
- * default network and any active TUN VPN or 464XLAT CLAT link, which an app UID cannot read from
- * Linux's routing tables. Keeps one subscription across panel reconnections and activity recreation.
+ * Publishes active IPv4 prefixes, next-hop gateways, and DNS servers for ikernel's dual-NIC
+ * routing (en0 = Wi-Fi / CarPlay LAN, en1 = non-Wi-Fi WAN), and provides an SCM_RIGHTS
+ * socket-binding server (<home>/net-bind.sock) so en1 traffic binds to a validated VPN
+ * (not riding on unvalidated CarPlay Wi-Fi) or a validated non-Wi-Fi network (cellular,
+ * Ethernet, etc.) via Network.bindSocket(). en1 is never bound to TRANSPORT_WIFI.
  */
 final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private static NetworkLink current;
     private final ConnectivityManager cm;
+    private final File home;
     private final File file;
     private final File lockFile;
     private RandomAccessFile lockRaf;
     private FileLock publisherLock;
+
     private Network defaultNetwork;
+    private Network wifiNetwork;
+    private boolean wifiValidated;
+    private Network cellularNetwork;
+    private boolean cellularRequested;
+    private final LinkedHashSet<Network> nonWifiNetworks = new LinkedHashSet<>();
+    private final LinkedHashSet<Network> validatedNonWifiNetworks = new LinkedHashSet<>();
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
+    private final LinkedHashSet<Network> validatedVpnNetworks = new LinkedHashSet<>();
+    private final LinkedHashSet<Network> vpnOnUnvalidatedWifi = new LinkedHashSet<>();
+
+    private LocalSocket bindListeningSocket;
+    private LocalServerSocket bindServer;
+    private Thread bindThread;
+
+    private final ConnectivityManager.NetworkCallback wifiCallback = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                wifiNetwork = network;
+                NetworkCapabilities caps = null;
+                try { caps = cm.getNetworkCapabilities(network); } catch (RuntimeException ignored) { }
+                wifiValidated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                reevaluateVpnUnderlaysLocked();
+                syncCellularRequest();
+                refreshAll();
+            }
+        }
+
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                wifiNetwork = network;
+                boolean validated = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                if (validated == wifiValidated) return;
+                wifiValidated = validated;
+                reevaluateVpnUnderlaysLocked();
+                syncCellularRequest();
+                refreshAll();
+            }
+        }
+
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                wifiNetwork = network;
+                refreshAll();
+            }
+        }
+
+        @Override public void onLost(Network network) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                if (network.equals(wifiNetwork)) {
+                    wifiNetwork = null;
+                    wifiValidated = false;
+                    reevaluateVpnUnderlaysLocked();
+                    syncCellularRequest();
+                    refreshAll();
+                }
+            }
+        }
+    };
+
+    private final ConnectivityManager.NetworkCallback validatedCallback = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                updateValidatedNetworkLocked(network, null);
+                refreshAll();
+            }
+        }
+
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                updateValidatedNetworkLocked(network, caps);
+                refreshAll();
+            }
+        }
+
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                updateValidatedNetworkLocked(network, null);
+                refreshAll();
+            }
+        }
+
+        @Override public void onLost(Network network) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                boolean changed = nonWifiNetworks.remove(network);
+                changed |= validatedNonWifiNetworks.remove(network);
+                changed |= validatedVpnNetworks.remove(network);
+                changed |= vpnOnUnvalidatedWifi.remove(network);
+                if (changed) refreshAll();
+            }
+        }
+    };
+
+    private final ConnectivityManager.NetworkCallback cellularCallback = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                cellularNetwork = network;
+                updateValidatedNetworkLocked(network, null);
+                refreshAll();
+            }
+        }
+
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                cellularNetwork = network;
+                updateValidatedNetworkLocked(network, caps);
+                refreshAll();
+            }
+        }
+
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                cellularNetwork = network;
+                refreshAll();
+            }
+        }
+
+        @Override public void onLost(Network network) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                if (network.equals(cellularNetwork)) cellularNetwork = null;
+                validatedNonWifiNetworks.remove(network);
+                nonWifiNetworks.remove(network);
+                refreshAll();
+            }
+        }
+    };
 
     private final ConnectivityManager.NetworkCallback vpnCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.add(network);
+                updateVpnStatusLocked(network, null);
+                refreshAll();
+            }
+        }
+
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this) return;
+                vpnNetworks.add(network);
+                updateVpnStatusLocked(network, caps);
                 refreshAll();
             }
         }
@@ -59,6 +218,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.add(network);
+                updateVpnStatusLocked(network, null);
                 refreshAll();
             }
         }
@@ -67,6 +227,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.remove(network);
+                validatedVpnNetworks.remove(network);
+                vpnOnUnvalidatedWifi.remove(network);
                 refreshAll();
             }
         }
@@ -74,6 +236,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     private NetworkLink(ConnectivityManager cm, File home) {
         this.cm = cm;
+        this.home = home;
         this.file = new File(home, "network-v4");
         this.lockFile = new File(home, "network-dns.lock");
     }
@@ -106,16 +269,23 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     static synchronized void start(Context context, File home) {
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
-        if (cm == null || (current != null && current.file.getParentFile().equals(home))) return;
+        if (cm == null || (current != null && current.home.equals(home))) return;
         try {
-            if (current != null) {
-                try { cm.unregisterNetworkCallback(current); } catch (RuntimeException ignored) { }
-                try { cm.unregisterNetworkCallback(current.vpnCallback); } catch (RuntimeException ignored) { }
-                current.releaseLock();
-            }
+            if (current != null) current.stop();
             current = new NetworkLink(cm, home);
             current.defaultNetwork = cm.getActiveNetwork();
+            current.startBindServer();
             cm.registerDefaultNetworkCallback(current);
+            NetworkRequest wifiReq = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build();
+            cm.registerNetworkCallback(wifiReq, current.wifiCallback);
+            NetworkRequest validatedReq = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            cm.registerNetworkCallback(validatedReq, current.validatedCallback);
             NetworkRequest vpnReq = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -125,12 +295,236 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             current.acquireLock();
         } catch (RuntimeException e) {
             if (current != null) {
-                try { cm.unregisterNetworkCallback(current); } catch (RuntimeException ignored) { }
-                try { cm.unregisterNetworkCallback(current.vpnCallback); } catch (RuntimeException ignored) { }
-                current.releaseLock();
+                current.stop();
+                current = null;
             }
-            current = null;
             Log.w("iDroid", "Default network unavailable", e);
+        }
+    }
+
+    private void stop() {
+        try { cm.unregisterNetworkCallback(this); } catch (RuntimeException ignored) { }
+        try { cm.unregisterNetworkCallback(wifiCallback); } catch (RuntimeException ignored) { }
+        try { cm.unregisterNetworkCallback(validatedCallback); } catch (RuntimeException ignored) { }
+        try { cm.unregisterNetworkCallback(vpnCallback); } catch (RuntimeException ignored) { }
+        if (cellularRequested) {
+            try { cm.unregisterNetworkCallback(cellularCallback); } catch (RuntimeException ignored) { }
+            cellularRequested = false;
+        }
+        cellularNetwork = null;
+        if (bindServer != null) {
+            try { bindServer.close(); } catch (IOException ignored) { }
+            bindServer = null;
+        }
+        if (bindListeningSocket != null) {
+            try { bindListeningSocket.close(); } catch (IOException ignored) { }
+            bindListeningSocket = null;
+        }
+        if (bindThread != null) {
+            bindThread.interrupt();
+            bindThread = null;
+        }
+        releaseLock();
+    }
+
+    private boolean isVpnUnderlyingUnvalidatedWifiLocked(NetworkCapabilities caps) {
+        if (wifiNetwork == null || wifiValidated) return false;
+        if (Build.VERSION.SDK_INT >= 33 && caps != null) {
+            List<Network> underlying = caps.getUnderlyingNetworks();
+            if (underlying != null && !underlying.isEmpty()) {
+                boolean hasNonWifi = false;
+                boolean hasWifi = false;
+                for (Network u : underlying) {
+                    if (u == null) continue;
+                    if (u.equals(wifiNetwork)) {
+                        hasWifi = true;
+                        continue;
+                    }
+                    try {
+                        NetworkCapabilities uc = cm.getNetworkCapabilities(u);
+                        if (uc != null && !uc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                                && !uc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                                && uc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            hasNonWifi = true;
+                        }
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+                return hasWifi && !hasNonWifi;
+            }
+        }
+        // Fallback when underlying networks are unavailable: if Android's active default
+        // is unvalidated Wi-Fi and no validated non-Wi-Fi network exists, treat the VPN
+        // as riding on the unvalidated Wi-Fi.
+        return validatedNonWifiNetworks.isEmpty() && wifiNetwork.equals(defaultNetwork);
+    }
+
+    private void updateVpnStatusLocked(Network network, NetworkCapabilities caps) {
+        NetworkCapabilities nc = caps;
+        if (nc == null) {
+            try { nc = cm.getNetworkCapabilities(network); } catch (RuntimeException ignored) { }
+        }
+        if (nc == null || !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return;
+        boolean validated = nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        if (validated) {
+            validatedVpnNetworks.add(network);
+        } else {
+            validatedVpnNetworks.remove(network);
+        }
+        if (isVpnUnderlyingUnvalidatedWifiLocked(nc)) {
+            vpnOnUnvalidatedWifi.add(network);
+        } else {
+            vpnOnUnvalidatedWifi.remove(network);
+        }
+    }
+
+    private void reevaluateVpnUnderlaysLocked() {
+        for (Network vpn : vpnNetworks) {
+            updateVpnStatusLocked(vpn, null);
+        }
+    }
+
+    private void updateValidatedNetworkLocked(Network network, NetworkCapabilities caps) {
+        NetworkCapabilities nc = caps;
+        if (nc == null) {
+            try { nc = cm.getNetworkCapabilities(network); } catch (RuntimeException ignored) { }
+        }
+        if (nc == null) return;
+        if (nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            vpnNetworks.add(network);
+            updateVpnStatusLocked(network, nc);
+            return;
+        }
+        if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            // Never place Wi-Fi into en1's non-Wi-Fi candidate sets.
+            nonWifiNetworks.remove(network);
+            validatedNonWifiNetworks.remove(network);
+            return;
+        }
+        if (nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            nonWifiNetworks.add(network);
+            if (nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                validatedNonWifiNetworks.add(network);
+            } else {
+                validatedNonWifiNetworks.remove(network);
+            }
+            reevaluateVpnUnderlaysLocked();
+        }
+    }
+
+    private void syncCellularRequest() {
+        boolean wantCellular = wifiNetwork != null && !wifiValidated;
+        if (wantCellular && !cellularRequested) {
+            try {
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build();
+                cm.requestNetwork(req, cellularCallback);
+                cellularRequested = true;
+            } catch (RuntimeException e) {
+                Log.w("iDroid", "Cannot request cellular WAN", e);
+            }
+        } else if (!wantCellular && cellularRequested) {
+            try { cm.unregisterNetworkCallback(cellularCallback); } catch (RuntimeException ignored) { }
+            cellularRequested = false;
+            cellularNetwork = null;
+        }
+    }
+
+    private void startBindServer() {
+        File sockFile = new File(home, "net-bind.sock");
+        sockFile.delete();
+        try {
+            LocalSocket local = new LocalSocket(LocalSocket.SOCKET_STREAM);
+            local.bind(new LocalSocketAddress(sockFile.getAbsolutePath(),
+                    LocalSocketAddress.Namespace.FILESYSTEM));
+            bindListeningSocket = local;
+            bindServer = new LocalServerSocket(local.getFileDescriptor());
+            bindThread = new Thread(() -> runBindServer(bindServer), "iDroid-NetBind");
+            bindThread.setDaemon(true);
+            bindThread.start();
+        } catch (IOException e) {
+            if (bindListeningSocket != null) {
+                try { bindListeningSocket.close(); } catch (IOException ignored) { }
+                bindListeningSocket = null;
+            }
+            bindServer = null;
+            Log.w("iDroid", "Cannot start net-bind server", e);
+        }
+    }
+
+    private void runBindServer(LocalServerSocket server) {
+        while (!Thread.currentThread().isInterrupted()) {
+            try (LocalSocket client = server.accept()) {
+                int sel = client.getInputStream().read();
+                FileDescriptor[] fds = client.getAncillaryFileDescriptors();
+                int ack = 1;
+                if (fds != null && fds.length > 0 && fds[0] != null) {
+                    try {
+                        Network target = selectBindNetwork(sel);
+                        if (target != null) {
+                            target.bindSocket(fds[0]);
+                            ack = 0;
+                        }
+                    } catch (IOException | RuntimeException ignored) {
+                    } finally {
+                        for (FileDescriptor fd : fds) {
+                            if (fd != null) {
+                                try { Os.close(fd); } catch (ErrnoException ignored) { }
+                            }
+                        }
+                    }
+                }
+                client.getOutputStream().write(ack);
+            } catch (IOException e) {
+                if (bindServer != server) break;
+            }
+        }
+    }
+
+    static <T> T selectEn1Target(
+            Collection<T> validatedVpns,
+            Set<T> vpnsOnUnvalidatedWifi,
+            Collection<T> validatedNonWifi,
+            T cellularNet,
+            Collection<T> nonWifiNets,
+            T wifiNet) {
+        if (validatedVpns != null) {
+            for (T vpn : validatedVpns) {
+                if (vpn == null) continue;
+                if (wifiNet != null && vpn.equals(wifiNet)) continue;
+                if (vpnsOnUnvalidatedWifi != null && vpnsOnUnvalidatedWifi.contains(vpn)) continue;
+                return vpn;
+            }
+        }
+        if (validatedNonWifi != null) {
+            for (T n : validatedNonWifi) {
+                if (n != null && (wifiNet == null || !n.equals(wifiNet))) return n;
+            }
+        }
+        if (cellularNet != null && (wifiNet == null || !cellularNet.equals(wifiNet))) {
+            return cellularNet;
+        }
+        if (nonWifiNets != null) {
+            for (T n : nonWifiNets) {
+                if (n != null && (wifiNet == null || !n.equals(wifiNet))) return n;
+            }
+        }
+        return null;
+    }
+
+    private Network selectBindNetwork(int selector) {
+        synchronized (NetworkLink.class) {
+            if (selector == 0) return wifiNetwork;
+            return selectEn1Target(
+                    validatedVpnNetworks,
+                    vpnOnUnvalidatedWifi,
+                    validatedNonWifiNetworks,
+                    cellularNetwork,
+                    nonWifiNetworks,
+                    wifiNetwork);
         }
     }
 
@@ -138,6 +532,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         synchronized (NetworkLink.class) {
             if (current != this) return;
             defaultNetwork = network;
+            reevaluateVpnUnderlaysLocked();
             refreshAll();
         }
     }
@@ -154,6 +549,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         synchronized (NetworkLink.class) {
             if (current != this) return;
             if (network.equals(defaultNetwork)) defaultNetwork = null;
+            reevaluateVpnUnderlaysLocked();
             refreshAll();
         }
     }
@@ -182,35 +578,93 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return false;
     }
 
-    private List<LinkProperties> collectOrderedLinkProperties() {
-        List<LinkProperties> out = new ArrayList<>();
-        LinkedHashSet<Network> seen = new LinkedHashSet<>();
-        // Active full-tunnel IPv4 VPNs take precedence over the underlying physical default
-        // network so TUN addresses and VPN-scoped DNS resolvers lead without leaking to IMS/MMS.
-        // Only record a VPN in seen when accepted, so an unpromoted split-tunnel VPN that is also
-        // Android's defaultNetwork is still retained by the default-network branch below.
-        for (Network vpn : vpnNetworks) {
-            if (vpn == null || seen.contains(vpn)) continue;
-            try {
-                LinkProperties lp = cm.getLinkProperties(vpn);
-                if (hasFullV4Default(lp)) {
-                    seen.add(vpn);
-                    out.add(lp);
+    static <T> List<T> orderNetworksForWan(
+            T defaultNet,
+            T wifiNet,
+            boolean wifiValidated,
+            T cellularNet,
+            Collection<T> nonWifiNets,
+            Collection<T> vpnNets) {
+        return orderNetworksForWan(
+                defaultNet,
+                wifiNet,
+                wifiValidated,
+                cellularNet,
+                nonWifiNets,
+                vpnNets,
+                Collections.emptySet(),
+                Collections.emptySet());
+    }
+
+    static <T> List<T> orderNetworksForWan(
+            T defaultNet,
+            T wifiNet,
+            boolean wifiValidated,
+            T cellularNet,
+            Collection<T> nonWifiNets,
+            Collection<T> vpnNets,
+            Collection<T> validatedVpns,
+            Set<T> vpnsOnUnvalidatedWifi) {
+        LinkedHashSet<T> ordered = new LinkedHashSet<>();
+        boolean preferNonWifi = wifiNet != null && !wifiValidated;
+        if (preferNonWifi) {
+            if (validatedVpns != null) {
+                for (T vpn : validatedVpns) {
+                    if (vpn == null) continue;
+                    if (vpnsOnUnvalidatedWifi != null && vpnsOnUnvalidatedWifi.contains(vpn)) continue;
+                    ordered.add(vpn);
                 }
-            } catch (RuntimeException ignored) {
             }
-        }
-        Network def = defaultNetwork;
-        if (def == null) {
-            try { def = cm.getActiveNetwork(); } catch (RuntimeException ignored) { }
-        }
-        if (def != null && !seen.contains(def)) {
-            try {
-                LinkProperties lp = cm.getLinkProperties(def);
-                if (lp != null) {
-                    seen.add(def);
-                    out.add(lp);
+            if (vpnNets != null) {
+                for (T vpn : vpnNets) {
+                    if (vpn == null) continue;
+                    if (vpnsOnUnvalidatedWifi != null && vpnsOnUnvalidatedWifi.contains(vpn)) continue;
+                    ordered.add(vpn);
                 }
+            }
+            if (cellularNet != null && !cellularNet.equals(wifiNet)) ordered.add(cellularNet);
+            if (nonWifiNets != null) {
+                for (T n : nonWifiNets) {
+                    if (n != null && !n.equals(wifiNet)) ordered.add(n);
+                }
+            }
+            if (defaultNet != null && !defaultNet.equals(wifiNet)) ordered.add(defaultNet);
+            return new ArrayList<>(ordered);
+        }
+        if (validatedVpns != null) ordered.addAll(validatedVpns);
+        if (vpnNets != null) ordered.addAll(vpnNets);
+        if (defaultNet != null) ordered.add(defaultNet);
+        if (wifiNet != null) {
+            ordered.add(wifiNet);
+            // When Wi-Fi is validated, prefer en0 and avoid exposing standby non-Wi-Fi networks on en1.
+            if (wifiValidated) return new ArrayList<>(ordered);
+        }
+        if (cellularNet != null) ordered.add(cellularNet);
+        if (nonWifiNets != null) ordered.addAll(nonWifiNets);
+        return new ArrayList<>(ordered);
+    }
+
+    private List<LinkProperties> collectOrderedLinkProperties() {
+        Network activeDefault = defaultNetwork;
+        try {
+            Network active = cm.getActiveNetwork();
+            if (active != null) activeDefault = active;
+        } catch (RuntimeException ignored) {
+        }
+        List<Network> nets = orderNetworksForWan(
+                activeDefault,
+                wifiNetwork,
+                wifiValidated,
+                cellularNetwork,
+                validatedNonWifiNetworks.isEmpty() ? nonWifiNetworks : validatedNonWifiNetworks,
+                vpnNetworks,
+                validatedVpnNetworks,
+                vpnOnUnvalidatedWifi);
+        List<LinkProperties> out = new ArrayList<>(nets.size());
+        for (Network n : nets) {
+            try {
+                LinkProperties lp = cm.getLinkProperties(n);
+                if (lp != null) out.add(lp);
             } catch (RuntimeException ignored) {
             }
         }
@@ -247,13 +701,14 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // One 16-byte record per IPv4 address (address, mask, gateway, has_default in network byte order).
     private void refreshAll() {
         List<LinkProperties> allProps = collectOrderedLinkProperties();
-        File tmp = new File(file.getParentFile(), "network-v4.tmp");
+        File tmp = new File(home, "network-v4.tmp");
         try {
             LinkedHashSet<Integer> writtenAddrs = new LinkedHashSet<>();
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
                 for (LinkProperties properties : allProps) {
                     boolean hasDefault = hasFullV4Default(properties);
                     byte[] gateway = hasDefault ? selectDefaultGateway(properties.getRoutes()) : new byte[4];
+                    boolean hasGateway = (gateway[0] | gateway[1] | gateway[2] | gateway[3]) != 0;
                     for (LinkAddress a : properties.getLinkAddresses()) {
                         if (!(a.getAddress() instanceof Inet4Address)) continue;
                         byte[] addrBytes = a.getAddress().getAddress();
@@ -261,10 +716,26 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                                 | ((addrBytes[2] & 0xff) << 8) | (addrBytes[3] & 0xff);
                         if (ipInt == 0 || !writtenAddrs.add(ipInt)) continue;
                         int prefix = a.getPrefixLength();
+                        if (hasDefault && !hasGateway && prefix > 30) {
+                            // 464XLAT CLAT (192.0.0.4/32) and /32 WireGuard TUN interfaces need a /30
+                            // subnet so configd IPMonitor sees an on-subnet Ethernet router != addr.
+                            prefix = 30;
+                        }
                         int mask = prefix <= 0 ? 0 : -1 << (32 - prefix);
+                        byte[] entryGw = gateway;
+                        if (hasDefault && !hasGateway && prefix > 0 && prefix <= 30) {
+                            int hostPart = ipInt & ~mask;
+                            int peerInt = (ipInt & mask) | (hostPart == 1 ? 2 : 1);
+                            entryGw = new byte[]{
+                                    (byte) (peerInt >>> 24),
+                                    (byte) (peerInt >>> 16),
+                                    (byte) (peerInt >>> 8),
+                                    (byte) peerInt
+                            };
+                        }
                         out.write(addrBytes);
                         out.writeInt(mask);
-                        out.write(gateway);
+                        out.write(entryGw);
                         out.writeInt(hasDefault ? 1 : 0);
                     }
                 }
@@ -275,8 +746,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         } catch (IOException e) {
             tmp.delete();
             file.delete();
-            // No routes were published, so no DNS servers of this network either:
-            // clear the previous network's list rather than leave it stale.
             writeDns(null);
             Log.w("iDroid", "Cannot update network-v4", e);
         }
@@ -286,8 +755,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // crowd them out), for the kernel's UDP resolver fallback and idroid-dns's ServerAddresses.
     // Publishes an empty list when strict or active opportunistic Private DNS is enabled.
     private void writeDns(List<LinkProperties> allProps) {
-        File dns = new File(file.getParentFile(), "network-dns");
-        File tmp = new File(file.getParentFile(), "network-dns.tmp");
+        File dns = new File(home, "network-dns");
+        File tmp = new File(home, "network-dns.tmp");
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (DataOutputStream out = new DataOutputStream(bytes)) {
@@ -340,12 +809,12 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         } catch (IOException e) {
             tmp.delete();
             dns.delete();
-            Log.w("iDroid", "Cannot update network-dns", e);
         }
     }
 
-    static boolean privateDnsActive(LinkProperties properties) {
-        return Build.VERSION.SDK_INT >= 28
-                && (properties.getPrivateDnsServerName() != null || properties.isPrivateDnsActive());
+    private static boolean privateDnsActive(LinkProperties lp) {
+        if (lp == null || Build.VERSION.SDK_INT < 28) return false;
+        String server = lp.getPrivateDnsServerName();
+        return (server != null && !server.isEmpty()) || lp.isPrivateDnsActive();
     }
 }
