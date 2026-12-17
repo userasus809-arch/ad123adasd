@@ -637,7 +637,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.symptomsd-diag":                   true,
 	"com.apple.spindump":                         true,
 	"com.apple.SubmitDiagInfo":                   true,
-	"com.apple.suhelperd":                        true,
 	"com.apple.dasd":                             true,
 	"com.apple.coreduetd":                        true,
 	"com.apple.biomed":                           true,
@@ -782,6 +781,7 @@ var macFeatures = map[string]macFeature{
 		daemons: map[string]bool{
 			"com.apple.softwareupdated": true,
 			"com.apple.mobileassetd":    true,
+			"com.apple.suhelperd":       true,
 		},
 		agents: map[string]bool{
 			"com.apple.SoftwareUpdateNotificationManager": true,
@@ -847,7 +847,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-8\n"
+const macLaunchdPruneVersion = "mac-9\n"
 
 // macLaunchdPruneStamp marks which feature settings produced the pruned cache, so turning
 // a feature off or back on re-prunes on the next boot.
