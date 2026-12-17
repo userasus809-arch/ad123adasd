@@ -3348,6 +3348,7 @@ std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
 int g_route_source = -1;
+bool g_retry_route_watch = false;  // optional: started without network-v4
 
 NecpDescriptor* necp_descriptor(int fd) {
   for (auto& desc : g_necp)
@@ -3444,15 +3445,28 @@ void start_route_watch() {
   if (g_route_source >= 0) return;
   std::string home = std::string(path::root()) + "/..";
   int fd = -1;
-  if (access((home + "/network-v4").c_str(), F_OK) == 0 ||
-      access((home + "/network-dns").c_str(), F_OK) == 0) {
+  bool retry = access((home + "/network-v4").c_str(), F_OK) != 0;
+  if (!retry || access((home + "/network-dns").c_str(), F_OK) == 0) {
+    // The timer and its lazy epoll descriptor take priority over a retry watch.
+    if (retry) kevent::watch_network(-1);
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    // Leave one descriptor for the live UDP source probe.
+    if (fd >= 0 && retry) {
+      int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (spare < 0) {
+        close(fd);
+        fd = -1;
+      } else close(spare);
+    }
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
     }
   }
-  if (kevent::watch_network(fd)) g_route_source = fd;
+  if (kevent::watch_network(fd)) {
+    g_route_source = fd;
+    g_retry_route_watch = retry && fd >= 0;
+  }
   else {
     if (fd >= 0) close(fd);
     ILOG(kMissing, "necp: cannot watch network changes");
@@ -3480,6 +3494,14 @@ bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
   uint32_t source = net_ipv4_source();
+  // A later open can consume the probe's last slot. Only the optional
+  // retry watch yields; resample before applying the existing route grace.
+  if (!source && g_retry_route_watch && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
+    close(g_route_source);
+    g_route_source = -1;
+    g_retry_route_watch = false;
+    source = net_ipv4_source();
+  }
   const uint64_t now = commpage::absolute_time();
   bool up = source != 0;
   if (up) {
