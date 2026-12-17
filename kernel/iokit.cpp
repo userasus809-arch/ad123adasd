@@ -26,6 +26,7 @@
 #include <mutex>
 #include <set>
 #include <new>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1485,12 +1486,9 @@ class Reader {
     p_ += (n + 3) & ~3u;
     return s;
   }
-  std::vector<uint64_t> scalars() {
-    uint32_t n = u32();
-    std::vector<uint64_t> v(n);
-    if (n) memcpy(v.data(), p_, n * 8ull);
-    p_ += n * 8ull;
-    return v;
+  void scalars(std::span<uint64_t> values) {
+    if (!values.empty()) memcpy(values.data(), p_, values.size_bytes());
+    p_ += values.size_bytes();
   }
 
   bool interest(std::string& type, uint64_t (&refs)[8], bool wide) {
@@ -3753,9 +3751,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
       // The GPU bundle's calls are every frame's: in the log only with the traps.
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
-      const bool gpu_call = (event_port || (conn && conn->type == gpu::kBundleClient &&
-                                            conforms(g_nodes[conn->node], gpu::kServiceClass))) &&
-                            !log_on(Log::kTrap);
+      const bool gpu_client = conn && conn->type != kHidFastPathClientType &&
+                              g_nodes[conn->node].socket.empty() && conforms(g_nodes[conn->node], gpu::kServiceClass);
+      const bool gpu_call = (event_port || (gpu_client && conn->type == gpu::kBundleClient)) && !log_on(Log::kTrap);
       if (!event_port && !conn) {
         out.ret = kIOReturnBadArgument;
         return true;
@@ -3768,7 +3766,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
       }
       uint32_t selector = rd.u32();
-      std::vector<uint64_t> scalars = rd.scalars();
+      // GPU calls carry at most kScalars words on the link. Copy from the (possibly
+      // unaligned) message as before, keeping larger calls on the ordinary path.
+      const uint32_t input_count = rd.u32();
+      uint64_t words[gpulink::kScalars];
+      std::vector<uint64_t> scalars;
+      const bool local = (event_port || gpu_client) && input_count <= gpulink::kScalars;
+      if (!local) scalars.resize(input_count);
+      std::span<uint64_t> inputs(local ? words : scalars.data(), input_count);
+      rd.scalars(inputs);
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
@@ -3776,7 +3782,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_addr = rd.u64();
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
-      auto method_reply = [&](const void* data, uint32_t size, const std::vector<uint64_t>& values) {
+      auto method_reply = [&](const void* data, uint32_t size, std::span<const uint64_t> values) {
         // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
         // in-band result, the scalars and the OOL size once, after the method sized its reply.
         const size_t padded = (size_t{size} + 3) & ~size_t{3};
@@ -3787,9 +3793,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(ool_written);
       };
       if (event_port) {
-        if (scalar_out > 16) scalar_out = 16;
-        std::vector<uint64_t> oscal(scalar_out);
-        int32_t r = gpu::event_method(rq.kobj_data & ~gpu::kEventPortTag, selector, scalars, oscal);
+        scalar_out = std::min(scalar_out, gpulink::kScalars);
+        uint64_t result[gpulink::kScalars] = {};
+        std::span<uint64_t> oscal(result, scalar_out);
+        int32_t r = gpu::event_method(rq.kobj_data & ~gpu::kEventPortTag, selector, inputs, oscal);
         if (r) {
           ILOG(kMissing, "GPU event port %llu method %u -> %#x",
                (unsigned long long)(rq.kobj_data & ~gpu::kEventPortTag), selector, r);
@@ -3834,10 +3841,36 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           logf("  io_connect_method body(%u): %s", rq.size, hex);
         }
         logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
-             selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+             selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
       if (inband_out > 4096) inband_out = 4096;
-      if (scalar_out > 16) scalar_out = 16;
+      scalar_out = std::min(scalar_out, gpulink::kScalars);
+      if (gpu_client) {
+        // Serialize the actual GPU reply without first allocating the caller's maximum.
+        uint64_t result[gpulink::kScalars] = {};
+        std::span<uint64_t> oscal(result, scalar_out);
+        std::vector<uint8_t> so;
+        int32_t r = gpu::method(cn.type, selector, inputs, inband, ool_addr && ool_out ? ool_out : inband_out,
+                                oscal, so);
+        if (r) {
+          ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
+          out.ret = r;
+          return true;
+        }
+        if (ool_addr && ool_out) {
+          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          ool_written = so.size();
+          inband_out = 0;
+        } else {
+          inband_out = static_cast<uint32_t>(so.size());
+        }
+        method_reply(so.data(), inband_out, oscal);
+        return true;
+      }
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (!g_nodes[cn.node].socket.empty()) {
@@ -3897,27 +3930,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           } else {
             __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
           }
-        }
-      } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
-        std::vector<uint8_t> so;
-        int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so);
-        if (r) {
-          ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
-          out.ret = r;
-          return true;
-        }
-        if (ool_addr && ool_out) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
-            out.ret = kIOReturnBadArgument;
-            return true;
-          }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
-          ool_written = so.size();
-          inband_out = 0;
-        } else {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
         // CPU scaler::transfer does not wait on or signal IOSurfaceSharedEvent ports carried in
