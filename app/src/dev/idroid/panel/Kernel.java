@@ -747,8 +747,8 @@ final class Kernel {
     }
 
     private static void watchReattached(Context app, int boot) {
-        final long[] identity = findInitialIkernelIdentity();
         Thread t = new Thread(() -> {
+            final long[] identity = findInitialIkernelIdentity();
             while (true) {
                 android.os.SystemClock.sleep(1000);
                 synchronized (bootLock) {
