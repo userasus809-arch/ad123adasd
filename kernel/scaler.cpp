@@ -2,6 +2,9 @@
 
 #include "scaler.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -392,6 +395,70 @@ struct PlaneCopy {
   }
 };
 
+#if defined(__aarch64__)
+// Full-size NV12 preview. Chroma centres lie between luma pixels, so each
+// component takes three quarters of this pair and one quarter of its neighbour.
+// Preserve sample()'s two truncations, including at a clamped edge.
+struct Chroma {
+  uint16x8_t even, odd;  // four interleaved CbCr pairs for each parity
+};
+
+inline Chroma horizontal(const uint8_t* row, int x, int width) {
+  const uint8x8_t cur = vld1_u8(row + x);
+  const uint16x4_t pairs = vreinterpret_u16_u8(cur);
+  const uint8x8_t left = x ? vld1_u8(row + x - 2)
+                           : vreinterpret_u8_u16(vext_u16(vdup_lane_u16(pairs, 0), pairs, 3));
+  const uint8x8_t right = x + 8 < width ? vld1_u8(row + x + 2)
+                                       : vreinterpret_u8_u16(vext_u16(pairs, vdup_lane_u16(pairs, 3), 1));
+  const uint16x8_t three = vmull_u8(cur, vdup_n_u8(3));
+  auto mix = [&](uint8x8_t adjacent) {
+    const uint16x8_t sum = vaddw_u8(three, adjacent);
+    return vaddq_u16(vshlq_n_u16(sum, 6), vshrq_n_u16(sum, 2));  // sum * 257 / 4
+  };
+  return {mix(left), mix(right)};
+}
+
+void preview_rows(void* ctx, int first, int last) {
+  const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
+  const Plane& y = c.s->pl[0];
+  const Plane& uv = c.s->pl[1];
+  const Plane& out = c.d->pl[0];
+  const Csc& k = *c.k;
+  for (int r = first; r < last; ++r) {
+    const uint8_t* luma = y.p + r * y.stride;
+    const uint8_t* current = uv.p + (r / 2) * uv.stride;
+    const int other = std::clamp(r / 2 + (r % 2 ? 1 : -1), 0, uv.h - 1);
+    const uint8_t* adjacent = uv.p + other * uv.stride;
+    uint8_t* dst = out.p + r * out.stride;
+    for (int end = 0; end < y.w;) {
+      // Repeat a few pixels in the last vector instead of reading row padding.
+      const int x = std::min(end, y.w - 8);
+      end = x + 8;
+      const Chroma a = horizontal(current, x, y.w), b = horizontal(adjacent, x, y.w);
+      auto mix = [](uint16x8_t v, uint16x8_t w) { return vhaddq_u16(v, vhaddq_u16(v, w)); };
+      const uint16x8_t even = mix(a.even, b.even), odd = mix(a.odd, b.odd);
+      const uint16x8_t u = vzip1q_u16(vuzp1q_u16(even, even), vuzp1q_u16(odd, odd));
+      const uint16x8_t v = vzip1q_u16(vuzp2q_u16(even, even), vuzp2q_u16(odd, odd));
+      const uint16x8_t l = vmulq_n_u16(vmovl_u8(vld1_u8(luma + x)), 257);
+      // The 8-bit YUV-to-RGB matrices fit in signed 32 bits even before the shift.
+      auto component = [&](int i, uint16x4_t L, uint16x4_t U, uint16x4_t V) {
+        int32x4_t acc = vdupq_n_s32(int32_t(k.off[i]));
+        acc = vmlaq_n_s32(acc, vreinterpretq_s32_u32(vmovl_u16(L)), k.m[i][0]);
+        acc = vmlaq_n_s32(acc, vreinterpretq_s32_u32(vmovl_u16(U)), k.m[i][1]);
+        acc = vmlaq_n_s32(acc, vreinterpretq_s32_u32(vmovl_u16(V)), k.m[i][2]);
+        return vrshrn_n_u32(vmull_n_u16(vqshrun_n_s32(acc, 12), 255), 16);
+      };
+      auto channel = [&](int i) {
+        return vmovn_u16(vcombine_u16(component(i, vget_low_u16(l), vget_low_u16(u), vget_low_u16(v)),
+                                      component(i, vget_high_u16(l), vget_high_u16(u), vget_high_u16(v))));
+      };
+      const uint8x8x4_t bgra = {{channel(2), channel(1), channel(0), vdup_n_u8(255)}};
+      vst4_u8(dst + 4 * x, bgra);
+    }
+  }
+}
+#endif
+
 // Between two 420v surfaces or two 420f surfaces the colour matrix is the identity.
 // Each plane reads only its counterpart, with the same sampling and rounding as copy_rows.
 template <int plane>
@@ -584,6 +651,16 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
           Box to, uint32_t transform, bool over) {
   const Image s = image_of(sp, sbase), d = image_of(dp, dbase);
   const Csc k = csc_for(s, d);
+#if defined(__aarch64__)
+  if (s.f.kind == Kind::kYuv8 && dp.pixel_format == fourcc("BGRA") && !transform && !over && sbase != dbase &&
+      s.w >= 8 && !(s.w % 2) && !(s.h % 2) && s.w == d.w && s.h == d.h && !from.x && !from.y &&
+      from.w == s.w && from.h == s.h && !to.x && !to.y && to.w == dp.width && to.h == dp.height) {
+    PlaneCopy c{};
+    c.s = &s, c.d = &d, c.k = &k;
+    Pool::run(d.h, preview_rows, &c);
+    return;
+  }
+#endif
   // The source point (in the source's luma or only plane's pixels) under the destination's
   // point (X, Y): its place in the destination rectangle (0..1 each way), the transform undone,
   // in the source rectangle. Affine, so three points give it.

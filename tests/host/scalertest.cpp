@@ -340,6 +340,28 @@ int main() {
     expect(ok, format == k420v ? "420v over the inset is opaque" : "x420 over the inset is opaque");
   }
 
+  // NV12 has opaque alpha. Compositing it over a destination exercises the general
+  // sampler and must give the same bytes as a plain preview conversion, padding included.
+  for (uint32_t fmt : {k420v, k420f}) {
+    bool same = true;
+    for (int width : {6, 8, 10, 12, 14, 16, 18, 64, 1170}) {
+      const int height = width == 1170 ? 720 : 18;
+      const auto s = yuv(width, height, fmt);
+      auto d = bgra(width, height);
+      d.offset = 24;
+      d.alloc_size += d.offset;
+      std::vector<uint8_t> pixels(s.alloc_size), direct(d.alloc_size, 0xab), over(direct);
+      uint32_t seed = 42;
+      for (auto& v : pixels) v = (seed = seed * 1664525u + 1013904223u) >> 24;
+      const scaler::Rect from{0, 0, float(width), float(height)};
+      const scaler::Box to{0, 0, uint32_t(width), uint32_t(height)};
+      scaler::copy(s, pixels.data(), from, d, direct.data(), to, 0);
+      scaler::copy(s, pixels.data(), from, d, over.data(), to, 0, true);
+      same = same && direct == over;
+    }
+    expect(same, fmt == k420v ? "420v preview matches general sampler" : "420f preview matches general sampler");
+  }
+
   // RGB to Y'CbCr and back keeps a colour.
   {
     const iosurface::Props a = bgra(64, 32), y = yuv(64, 32, k420v);
