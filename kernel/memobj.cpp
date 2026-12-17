@@ -309,11 +309,13 @@ void free_entry(int i) {
   g->used--;
 }
 
-bool scan_mapped_entries(bool (&mapped)[kEntries]) {
+bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
+  // Preserve the existing full scan for an initially empty snapshot.
+  const bool scan_all = remaining == 0;
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   bool complete = true;
-  for (int k = 0; k < n && complete; ++k) {
+  for (int k = 0; k < n && complete && (scan_all || remaining); ++k) {
     char p[64];
     path::format_proc_pid(p, sizeof p, pids[k], "/maps");
     int fd = open(p, O_RDONLY | O_CLOEXEC);
@@ -322,7 +324,7 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
-    complete = mark_mapped_entries(mapped, [fd](char* buf, size_t n) { return read(fd, buf, n); });
+    complete = exclude_mapped_entries(cand, remaining, [fd](char* buf, size_t n) { return read(fd, buf, n); });
     close(fd);
   }
   return complete;
@@ -333,6 +335,7 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
 void collect_unlocked(uint64_t claim_token = 0) {
   bool cand[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
+  size_t remaining = 0;
   {
     shm::Hold h(g->lock);
     for (int i = 1; i < kEntries; ++i) {
@@ -340,11 +343,13 @@ void collect_unlocked(uint64_t claim_token = 0) {
           __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
         cand[i] = true;
         cand_gen[i] = g->entries[i].gen;
+        ++remaining;
       }
     }
   }
-  bool mapped[kEntries] = {};
-  const bool complete = scan_mapped_entries(mapped);
+  // Once every candidate has a mapping, no further scan can change what
+  // this pass can unlink.
+  const bool complete = scan_mapped_entries(cand, remaining);
   int freed = 0;
   int used = 0;
   {
@@ -360,7 +365,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
       for (int i = 1; i < kEntries; ++i)
         if (cand[i] && g->entries[i].used && g->entries[i].gen == cand_gen[i] &&
             g->entries[i].backing == 0 &&
-            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 && !mapped[i]) {
+            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
           free_entry(i);
           ++freed;
         }
