@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tamim468 <79998020+Tamim468@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:40:34 +0000
+Subject: [PATCH] validation: bless runtime floor opened chains
+
+Co-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>
+Agent-Logs-Url: https://github.com/copilot/tasks/ff1477ef-74c5-48e6-920a-42eade7d67cc
+Upstream-Status: Pending
+---
+ .../src/candidate/platform/enables/opened_chains.txt          | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
+index 6734d42dd492ccc8799ca3ba936c34da9cf76ff6..e685fe90f3f03efb960aaafcde26c23ba0e47117 100644
+--- a/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
++++ b/crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt
+@@ -26,5 +26,5 @@ nvidia-rtx50-linux device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129
+ nvidia-rtx50-linux restricted f6b4c55f30c850b2b48c39137957e40af78fae32ba87adad0cb59061910195cb members=84 extensions=12
+ nvidia-rtx5080-laptop device 3e60daa1ade446f3c04750a0930210e119a4a0985ceb037d97d129d229c13a5a members=85 extensions=24
+ nvidia-rtx5080-laptop restricted f6b4c55f30c850b2b48c39137957e40af78fae32ba87adad0cb59061910195cb members=84 extensions=12
+-runtime-floor device 0a51a3994b12900d11f7e3dfc0798a03e1f2c63afe81fcc33e0fe9cfacc0ae5f members=44 extensions=1
+-runtime-floor restricted a4526f579f4fab1e181622ef1a8d2c312283748e256149337a87c0ca435e82b2 members=52 extensions=1
++runtime-floor device ac0f32a1187d9defa3c01e02f94f37a6367b0b5792bae931f921a0736549d89b members=43 extensions=1
++runtime-floor restricted 7f96a28a580aaccdc50578c221b4c662872b331dcebe6b0d4f69d2bf44cf0b8a members=51 extensions=1
