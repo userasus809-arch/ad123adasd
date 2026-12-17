@@ -316,6 +316,9 @@ std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
+std::atomic<bool> g_timer_live{false};  // A host timer survives same-process exec.
+std::atomic<bool> g_proc_requested{false}, g_proc_started{false};
+bool start_proc_watcher();
 bool g_threads_started = false;
 bool g_wl_watch_armed = false;  // guarded by g_lock: run wl_watchdog() while workloops are active
 
@@ -765,6 +768,7 @@ void advance_periods(Knote& k, uint64_t now) {
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
+  uint64_t proc_retry_at = 0;
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
@@ -774,6 +778,13 @@ void* timer_main(void*) {
       KevHold h;
       uint64_t now = commpage::absolute_time();
       const uint64_t sec = ns_to_abs(1000000000ull);
+      if (g_proc_requested.load() && !g_proc_started.load()) {
+        if (!proc_retry_at) proc_retry_at = now + ns_to_abs(50000000ull);
+        if (now >= proc_retry_at && !start_proc_watcher()) proc_retry_at = now + sec;
+        if (!g_proc_started.load()) next = proc_retry_at;
+      } else {
+        proc_retry_at = 0;
+      }
       for (int t = 0; t < g_ntimer_knotes; ++t) {
         int i = g_timer_knotes[t];
         Knote& k = g_knotes[i];
@@ -892,21 +903,10 @@ void sig_check(int i) {
 }
 
 pthread_t g_proc_thread;
-// Process-private and sticky: a fork inherits the parent's value but gets a different
-// guest pid. Exec keeps the pid and may still have children to look after.
-std::atomic<int32_t> g_proc_watch_pid{0};
-
 void* proc_main(void*) {
   std::atomic<uint32_t>* w = proc::events_word();
   if (!w) return nullptr;
-  // Until the first child or EVFILT_PROC there is nothing to scan on another
-  // process's exec, fork or exit. Pid 1 also checks memory pressure.
-  const int32_t pid = proc::self_pid();
-  if (pid > 1) {
-    int32_t seen;
-    while ((seen = g_proc_watch_pid.load(std::memory_order_acquire)) != pid)
-      futex_call(&g_proc_watch_pid, FUTEX_WAIT_PRIVATE, seen);
-  }
+  // Inspect current state before sleeping: demand may precede thread startup.
   while (true) {
     uint32_t seq = w->load();
     // Children that were killed: looked for whenever something happens to a process and,
@@ -925,13 +925,53 @@ void* proc_main(void*) {
   return nullptr;
 }
 
+// Do not take g_lock: child publication can call watch_processes with the
+// process-table lock held, while a kevent caller can take them in the other order.
+bool start_proc_watcher() {
+  bool expected = false;
+  if (!g_proc_started.compare_exchange_strong(expected, true)) return true;
+  if (!create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr)) return true;
+  g_proc_started.store(false);
+  return false;
+}
+
+// May also start the retry service before the first kqueue. Publication reads
+// liveness without g_lock, so claim startup atomically and undo a failed claim.
+void start_timer_helper() {
+  bool expected = false;
+  if (!g_timer_live.compare_exchange_strong(expected, true)) return;
+  if (create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr)) g_timer_live.store(false);
+}
+
+// Called from subscription changes under g_lock, or child publication without it.
+void request_proc_watcher(bool publication) {
+  if (proc::self_pid() <= 1 || !proc::events_word()) return;
+  const bool requested = g_proc_requested.exchange(true);
+  if (requested && !publication) {
+    // Earlier child publication may have failed before any timer existed.
+    // Keep watcher attempts coalesced, but give these retained watches a retry.
+    if (!g_proc_started.load()) start_timer_helper();
+    return;
+  }
+  if (requested && (g_proc_started.load() || g_timer_live.load())) return;
+  if (!start_proc_watcher()) {
+    // A subscription can overlap this attempt while its start claim is held.
+    // Any failed request must therefore provide the timer-backed retry, even
+    // when child publication initiated it before the first kqueue.
+    start_timer_helper();
+    kick_timers();
+  }
+}
+
 void start_threads() {
-  if (g_threads_started) return;
+  if (g_threads_started) { start_timer_helper(); return; }
   g_threads_started = true;
   g_epoll = epoll_create1(EPOLL_CLOEXEC);
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
-  create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
-  create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+  start_timer_helper();
+  // PID 1 monitors pressure; a leaf starts no parked process watcher.
+  if (proc::events_word() && proc::self_pid() <= 1 && !g_proc_requested.exchange(true))
+    if (!start_proc_watcher()) kick_timers();
 }
 
 void kick_timers() {
@@ -1164,7 +1204,7 @@ int apply(int kq, const Kev& c) {
         // count and the watch are taken under one lock, so a child's exit cannot slip between
         // the two steps with its SIGCHLD dropped.
         k.sig_total = proc::watch_signal(static_cast<int32_t>(c.ident));
-        watch_processes();  // this process's watcher consumes the counts under g_lock
+        request_proc_watcher(false);  // this process's watcher consumes the counts under g_lock
         break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
@@ -1180,7 +1220,7 @@ int apply(int kq, const Kev& c) {
         k.p_execs = execs;
         k.p_forks = forks;
         k.p_status = status;
-        watch_processes();
+        request_proc_watcher(false);
         if (exited) {
           k.p_pending = NOTE_EXIT;
           activate(i);
@@ -2164,6 +2204,11 @@ void reset_after_fork() {
   g_edge_fd_count = 0;
   const pid_t pid = getpid();
   const bool forked = (pid != g_tables_pid);
+  if (forked) {
+    g_timer_live = false;
+    g_proc_requested.store(false);
+    g_proc_started.store(false);
+  }
   g_tables_pid = pid;
   if (forked && g_tables_wipe_on_fork) {
     // MADV_WIPEONFORK already reset g_t's tables to clean zero pages without touching the
@@ -2224,11 +2269,7 @@ void reset_after_fork() {
 
 void wake_timers() { kick_timers(); }
 
-void watch_processes() {
-  const int32_t pid = proc::self_pid();
-  if (pid > 1 && g_proc_watch_pid.exchange(pid, std::memory_order_release) != pid)
-    futex_call(&g_proc_watch_pid, FUTEX_WAKE_PRIVATE, INT_MAX);
-}
+void watch_processes() { request_proc_watcher(true); }
 
 bool watch_network(int fd) {
   KevHold h;
