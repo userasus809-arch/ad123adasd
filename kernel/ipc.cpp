@@ -186,7 +186,6 @@ struct Task {
   uint32_t name_hi;             // one past highest name index ever allocated in this task
   std::atomic<uint32_t> events; // kevent notifications for this task (shared futex)
   std::atomic<uint32_t> waiters; // watch_main threads currently sleeping on &events
-  uint32_t ring[kRing];         // ports whose watcher must be told (by port id), each once
   uint32_t ring_head, ring_tail;
   bool ring_overflow;           // one did not fit: the watcher looks at every port it watches
   bool fileports_pending;       // another task released a fileport we hold
@@ -219,6 +218,9 @@ struct Ipc {
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
+  // Keep task scans and new_task's reset off the 4 KiB of port ids per task.
+  // Resetting both indices empties a reused ring; post_hook writes each id before advancing the tail.
+  uint32_t rings[kMaxTasks][kRing];
 };
 
 Ipc* g;                // shared
@@ -601,7 +603,7 @@ void post_hook(Port& p, uint32_t id) {
   if (!p.hook_posted) {
     uint32_t next = (t.ring_tail + 1) % kRing;
     if (next != t.ring_head) {
-      t.ring[t.ring_tail] = id;
+      g->rings[p.hook_task][t.ring_tail] = id;
       t.ring_tail = next;
       p.hook_posted = true;
     } else {
@@ -1798,7 +1800,7 @@ void* watch_main(void*) {
         }
       }
       while (nbatch < 32 && t.ring_head != t.ring_tail) {
-        uint32_t id = t.ring[t.ring_head];
+        uint32_t id = g->rings[g_task][t.ring_head];
         t.ring_head = (t.ring_head + 1) % kRing;
         Port& p = g->ports[id];
         if (p.used && p.hook_task == g_task) {
