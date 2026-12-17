@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:25:36 +0000
+Subject: [PATCH] Cache: order struct digest fields at compile time
+
+The names and their ordering in each codec_struct! are known at
+compile time. Write each child node into its canonical slot instead
+of sorting names and moving nodes on every content digest. Keep the
+declaration order for encoding and decoding, and keep the general
+sorter for dynamic callers and enum variants.
+
+Check prefixes and all zero-field combinations against the runtime
+sorter. No artifact, hash definition or cache key version changes.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+iDroid: b5b9766238cfc0ff62eced5e16e1dc722cb0badd (FengQiuFQ/MapleDroid-Next#169)
+---
+ crates/metal2vulkan/src/cache/codec.rs       | 30 +++++++++++++++++++-
+ crates/metal2vulkan/src/cache/codec/tests.rs | 25 ++++++++++++++++
+ crates/metal2vulkan/src/cache/digest.rs      | 10 +++++--
+ 3 files changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 342831c7592b2fccccd41695590bf7ff36074b90..adb6731545b7d47c820e1bfe4c84c001df1ed3a4 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -573,6 +573,30 @@ fn get_tag<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], Malformed> {
+ 
+ // ---- Generated impls ----
+ 
++/// Struct field names are fixed and unique. Each field's position in the digest is the
++/// number of names before it in the byte order of `str::cmp`, computed at compile time.
++const fn field_rank(name: &str, names: &[&str]) -> usize {
++    const fn before(a: &[u8], b: &[u8]) -> bool {
++        let mut i = 0;
++        while i < a.len() && i < b.len() {
++            if a[i] != b[i] {
++                return a[i] < b[i];
++            }
++            i += 1;
++        }
++        a.len() < b.len()
++    }
++    let mut rank = 0;
++    let mut i = 0;
++    while i < names.len() {
++        if before(names[i].as_bytes(), name.as_bytes()) {
++            rank += 1;
++        }
++        i += 1;
++    }
++    rank
++}
++
+ /// A struct as its fields in declaration order. The pattern names every field and has no `..`,
+ /// so a new field fails to compile until it is added here. Its digest node names each field.
+ macro_rules! codec_struct {
+@@ -581,7 +605,11 @@ macro_rules! codec_struct {
+             const LEAF: bool = false;
+             fn digest(&self) -> Node {
+                 let $ty { $($f),* } = self;
+-                Node::fields(&mut [$((stringify!($f), Codec::digest($f))),*])
++                const NAMES: &[&str] = &[$(stringify!($f)),*];
++                let mut fields = [("", Node::ZERO); NAMES.len()];
++                $(fields[const { field_rank(stringify!($f), NAMES) }] =
++                    (stringify!($f), Codec::digest($f));)*
++                Node::ordered_fields(&fields)
+             }
+             fn put(&self, w: &mut Writer) {
+                 let $ty { $($f),* } = self;
+diff --git a/crates/metal2vulkan/src/cache/codec/tests.rs b/crates/metal2vulkan/src/cache/codec/tests.rs
+index 89980975bc1c24a4197e02ac36ab077aaf987563..d636ad5f24218bb41cd8e359f6a9922c1956fa2c 100644
+--- a/crates/metal2vulkan/src/cache/codec/tests.rs
++++ b/crates/metal2vulkan/src/cache/codec/tests.rs
+@@ -156,6 +156,31 @@ fn fields_are_named_not_numbered() {
+     assert_ne!(a.digest(), b.digest());
+ }
+ 
++/// Declaration order controls the artifact bytes, not the hash. Check prefixes and every
++/// combination of omitted fields against the general name sorter.
++#[test]
++fn fixed_field_order_matches_named_fields() {
++    struct Prefix {
++        xy: u8,
++        y: u8,
++        x: u8,
++        xa: u8,
++    }
++    codec_struct! { Prefix { xy, y, x, xa } }
++    for mask in 0..16u8 {
++        let [xy, y, x, xa] = [1, 2, 4, 8].map(|bit| mask & bit);
++        let value = Prefix { xy, y, x, xa };
++        assert_eq!(encode(&value), [xy, y, x, xa]);
++        let mut fields = [
++            ("xy", xy.digest()),
++            ("y", y.digest()),
++            ("x", x.digest()),
++            ("xa", xa.digest()),
++        ];
++        assert_eq!(value.digest(), Node::fields(&mut fields));
++    }
++}
++
+ /// A struct whose fields are all zero is zero, so a struct field added at its default is omitted
+ /// too; a value of all zeros is zero only when its encoding is.
+ #[test]
+diff --git a/crates/metal2vulkan/src/cache/digest.rs b/crates/metal2vulkan/src/cache/digest.rs
+index 3ad5e029cb6166815a7bc844d8c7a70c0553ddb9..78b0d76b8d66d5f9cf1c94ef88046120d38e7d4e 100644
+--- a/crates/metal2vulkan/src/cache/digest.rs
++++ b/crates/metal2vulkan/src/cache/digest.rs
+@@ -82,8 +82,7 @@ fn put_child(h: &mut Sha256, node: Node) {
+ }
+ 
+ /// Named fields, without the zero ones, in name order.
+-fn put_fields(h: &mut Sha256, fields: &mut [(&str, Node)]) {
+-    fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
++fn put_fields(h: &mut Sha256, fields: &[(&str, Node)]) {
+     let present = fields.iter().filter(|(_, node)| !node.is_zero()).count();
+     h.update((present as u64).to_le_bytes());
+     for (name, node) in fields.iter().filter(|(_, node)| !node.is_zero()) {
+@@ -120,6 +119,12 @@ impl Node {
+     /// A struct of `fields` (each by its name, unique within the struct), in any order: zero when
+     /// every field is.
+     pub(crate) fn fields(fields: &mut [(&str, Node)]) -> Node {
++        fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
++        Self::ordered_fields(fields)
++    }
++
++    /// As `fields`, with the field names already in ascending order.
++    pub(crate) fn ordered_fields(fields: &[(&str, Node)]) -> Node {
+         if fields.iter().all(|(_, node)| node.is_zero()) {
+             return Node::ZERO;
+         }
+@@ -133,6 +138,7 @@ impl Node {
+     pub(crate) fn variant(name: &str, fields: &mut [(&str, Node)]) -> Node {
+         let mut h = hasher(Form::Variant);
+         put_name(&mut h, name);
++        fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+         put_fields(&mut h, fields);
+         Node(Some(h.finalize().into()))
+     }
