@@ -795,6 +795,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
   th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
   th->reply_port = 0;
+  th->tsd = 0;  // Match the new image's initial x18 until dyld sets its thread pointer.
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
   th->call_state = 0;
