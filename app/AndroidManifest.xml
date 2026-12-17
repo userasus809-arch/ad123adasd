@@ -97,6 +97,15 @@
             android:name="moe.shizuku.client.V3_SUPPORT"
             android:value="true" />
         <!-- iOS kept running while the app is elsewhere (BackgroundService). -->
+        <!-- Explicit user action for background power saving: tapping the prompt backgrounds
+             the guest. Not exported; only this package's pending intent reaches it. -->
+        <receiver
+            android:name=".PowerSaveReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="dev.idroid.panel.POWER_SAVE_SLEEP" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".BackgroundService"
             android:exported="false"

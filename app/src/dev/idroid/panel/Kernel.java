@@ -440,6 +440,10 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        // A device switch ends this boot and starts another: close the old audio link before
+        // its guest is killed, so no reader is left on the old device's socket. The next
+        // Activity.onStart obtains a fresh link bound to the new guest's audio socket.
+        AudioLink.stopLive();
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
@@ -650,6 +654,14 @@ final class Kernel {
             synchronized (Kernel.class) {
                 if (process != p) return;  // an old watcher must not stop a newer boot's listener
                 closeVideo();  // includes an unexpected exit, with no reboot marker
+                // The guest process is gone, however it ended (halt, restart or crash), and
+                // this watcher still owns the current process. Retire the process-wide audio
+                // reader here too: a crash need not go through shutdown()/onEnd, and it can
+                // happen after the Activity's boot watcher has timed out. Retire by boot
+                // identity: the process check above keeps an old watcher out, and this keeps
+                // an exiting guest from stopping a reader already captured for its
+                // replacement (whose start() would then silently find running == false).
+                AudioLink.stopLive(boot);
             }
             boolean restart;
             boolean unexpectedExit = false;
@@ -764,6 +776,11 @@ final class Kernel {
                         if (boot != generation || process != null) return;
                         ++generation;
                     }
+                    // An earlier process's guest we reconnected to has exited. No onEnd or
+                    // boot watcher runs for a reattach, so retire the speaker reader bound to
+                    // this boot here: otherwise it retries a dead audio socket forever after
+                    // the user reconnects once and the guest later goes away.
+                    AudioLink.stopLive(boot);
                     WifiLink.stop();
                     return;
                 }
@@ -775,6 +792,10 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        // Every process-owned termination path reaches here, including Kernel.restart() from
+        // BackgroundService when the panel is swiped away with shut-down-on-remove enabled.
+        // That path bypasses onEnd and switchTo, so close the speaker reader here as well.
+        AudioLink.stopLive();
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();

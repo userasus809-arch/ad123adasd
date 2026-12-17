@@ -281,6 +281,12 @@ public final class MainActivity extends Activity {
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
+            // The guest system ended (clean shut down or restart): this is the definitive
+            // place to close its audio link. It runs for both, unlike the boot watcher,
+            // whose generation check skips a clean end. A restart's next onStart obtains a
+            // fresh link bound to the new boot's socket path.
+            AudioLink.stopLive();
+            BackgroundPowerSave.onGuestEnd(getApplicationContext(), Kernel.generation());
             if (!restart) {
                 runOnUiThread(this::finishAndRemoveTask);
                 return;
@@ -788,6 +794,10 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
+            // Entering PiP keeps the iOS surface on screen in the small window. A preceding
+            // onPause/onWindowFocusChanged(false) may have scheduled (or already sent) a
+            // background sleep; cancel it and wake the guest so the PiP panel is not blank.
+            BackgroundPowerSave.onForeground(getApplicationContext());
             if (bootHelp != null) bootHelp.hide();
             syncPerformanceOverlay(true);
             panel.cancelTouches();
@@ -864,6 +874,10 @@ public final class MainActivity extends Activity {
         applyPanelBrightness();
         applyImmersiveMode();
         syncPerformanceOverlay(isInPictureInPictureMode());
+        // Returning to the panel from Android: wake the guest for whichever away-path dimmed it.
+        // Pairs with the onPause/onWindowFocusChanged(false)/onStop triggers; the latch makes
+        // this idempotent if several resume callbacks fire for one switch.
+        BackgroundPowerSave.onForeground(getApplicationContext());
     }
 
     @Override
@@ -884,6 +898,11 @@ public final class MainActivity extends Activity {
         if (mic != null) mic.focus(false);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
+        // Power saving is authorised ONLY by onStop, which fires when the surface is really
+        // gone from the screen. onPause and focus loss are provisional: a system permission
+        // dialog (e.g. the camera request) or our own quick-actions sheet takes focus while the
+        // guest stays visible underneath, and dimming there would blank a panel the user can
+        // still see. Waking on the matching resume/focus callbacks stays unconditional.
         super.onPause();
     }
 
@@ -912,11 +931,17 @@ public final class MainActivity extends Activity {
                 quickActions.show();
             }
             applyImmersiveMode();
+            // Focus regained without a full onResume (e.g. returning from shade/split screen):
+            // wake a guest dimmed on the way out. Idempotent via BackgroundPowerSave's latch.
+            BackgroundPowerSave.onForeground(getApplicationContext());
         } else {
             returnKey.cancel();
             volumeKeys.cancel();
             if (macControls != null) scheduleKeyRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
+            // Focus loss is provisional and never authorizes sleep: a system permission dialog
+            // or a transient overlay removes focus while the guest stays visible. Only onStop,
+            // which means the surface truly left the screen, starts power saving.
         }
     }
 
@@ -939,16 +964,15 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        final AudioLink startSound = new AudioLink();
-        sound = startSound;
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
             // The service follows the guest, not the Activity connection. Keep the
             // decision with boot so an old failure cannot stop a newer guest.
+            Kernel.State state;
             synchronized (Kernel.class) {
-                Kernel.State state = Kernel.boot(app);
+                state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
                     BackgroundService.stop();
                     boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
@@ -968,8 +992,40 @@ public final class MainActivity extends Activity {
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
-            startLink.start(PanelLink.socketPath(app));
-            startSound.start(app, AudioLink.socketPath(app));
+            if (state != Kernel.State.FAILED) {
+                startLink.start(PanelLink.socketPath(app));
+                // A retired boot thread must NOT drive a foreground transition. While this
+                // boot was finishing, the user may have returned and left again: onStop would
+                // have retired startLink and scheduled a fresh background transition, and an
+                // unconditional onForeground here would clear that latch and wake a guest
+                // while the panel is still on the Android side. Keep the foreground latch on
+                // the Activity lifecycle thread; boot completion only asks for an idempotent
+                // wake retry, and only if this link is still current and the panel is visible.
+                runOnUiThread(() -> {
+                    if (link != startLink || startLink.stopped()) return;
+                    if (!resumed || isFinishing() || isDestroyed()
+                            || isInPictureInPictureMode()) return;
+                    BackgroundPowerSave.retryWake(app);
+                });
+            }
+            // Acquire the speaker reader ONLY for a running guest. NO_FIRMWARE and other
+            // terminal boot results must not leave a process-wide reader retrying a dead
+            // socket every 500 ms — onStop no longer stops it, so it would leak for the life
+            // of the process. Bind the reader to the confirmed boot's generation so an old
+            // watcher cannot retire the replacement's reader.
+            // Acquire the speaker reader only when this boot is still ours: a reconnect can
+            // finish after onStop retired startLink, and a guest that exited in that window
+            // would otherwise leave a reader retrying its dead socket with no watcher left
+            // (onEnd already consumed) for the life of the process. Both checks are the same
+            // link/generation guards used for the mic and the boot watcher above.
+            if (state == Kernel.State.RUNNING && link == startLink && !startLink.stopped()
+                    && !Kernel.ended()) {
+                final int boot = Kernel.generation();
+                final java.io.File soundPath = AudioLink.socketPath(app);
+                final AudioLink startSound = AudioLink.obtain(app, soundPath, boot);
+                sound = startSound;
+                startSound.start(app, soundPath);
+            }
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
@@ -983,7 +1039,9 @@ public final class MainActivity extends Activity {
             if (Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
-        haptics = HapticLink.open(this, startSound::outputLatencyMs);
+        // Follow the live reader, not this boot thread's local instance: changing the effects
+        // switch replaces the reader, and haptics must keep reading the new one's latency.
+        haptics = HapticLink.open(this, AudioLink::liveLatencyMs);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : this::decideReturn);
         linkDecided = false;  // the answer comes with this connection, before one of its records
@@ -992,9 +1050,10 @@ public final class MainActivity extends Activity {
         // the new level instead of copying the speaker level to a headset.
         if (mac || watch) audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
-        android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(ringerMode, ringer);
+        // Android's ring/silent switch is observed by BackgroundService for the whole guest
+        // session (application context), so it keeps following the guest even when this
+        // Activity is destroyed with the guest still playing. No ringer receiver is registered
+        // here. The phone's own Power Save mode still adjusts refresh rate while in front.
         android.content.IntentFilter powerSave = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSave, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(powerSaveMode, powerSave);
@@ -1026,16 +1085,9 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
-     * silent. A phone with no switch would otherwise be taken for one at silent.
+     * The phone's own Power Save mode changes the refresh rate while the panel is in front.
+     * The guest's ring/silent switch is observed in BackgroundService for the whole session.
      */
-    private final android.content.BroadcastReceiver ringerMode = new android.content.BroadcastReceiver() {
-        @Override
-        public void onReceive(android.content.Context context, android.content.Intent intent) {
-            link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        }
-    };
-
     private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
@@ -1065,6 +1117,12 @@ public final class MainActivity extends Activity {
                 android.os.SystemClock.sleep(2000);
                 if (boot != Kernel.generation()) return;
                 if (!Kernel.ended()) continue;
+                // A crashed guest (no onEnd callback): close its audio link here. A clean
+                // shut down, restart and device switch go through Kernel.onEnd / switchTo
+                // instead, which run even when this boot's generation has already moved on.
+                // Retire by this boot's identity so a reader captured for the boot that
+                // replaces this one is never stopped by this watcher.
+                AudioLink.stopLive(boot);
                 Kernel.report(boot, () -> {  // this boot's system is gone
                     BackgroundService.stop();
                     WifiLink.stop();
@@ -1210,6 +1268,12 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        // The panel is going to the Android side. If the user opted in, let the guest's
+        // screen sleep so iOS stops presenting frames (the idle GPU host is the main power
+        // cost) while its music, timers and notifications carry on over the still-live
+        // audio link. Deferred so a quick switch-back never flashes the guest's display.
+        final android.content.Context appCtx = getApplicationContext();
+        BackgroundPowerSave.onBackground(appCtx);
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
@@ -1227,10 +1291,14 @@ public final class MainActivity extends Activity {
         volumeAtHide = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
         panel.sampleFrames();
         if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
-        unregisterReceiver(ringerMode);
+        // Android's ring/silent switch is observed by BackgroundService for the guest
+        // session, not by this Activity, so swiping the panel away leaves it working.
         unregisterReceiver(powerSaveMode);
         if (volume != null) volume.stop();
-        if (sound != null) sound.stop();
+        // The guest keeps running in the background (BackgroundService), so its audio
+        // link must stay up too: cutting it here made the guest play into a closed pipe
+        // and left the phone silent after switching to another Android app. The link is
+        // process-wide (AudioLink.obtain) and is stopped when the guest system ends.
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();

@@ -77,6 +77,7 @@ constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kSleepMagic = 0x4c534449;       // 'IDSL': guest display power (sleep/wake)
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
@@ -90,6 +91,17 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
+// Set by IOMobileFramebuffer's owner. seq is the host's ordered power-request version; a
+// wake that arrives after a sleep must win even if the guest's input thread applies them out
+// of order across connections. seq==0 is an older host without versions (apply unconditionally).
+std::atomic<void (*)(bool sleep, uint32_t seq)> g_panel_sleep_cb{nullptr};
+uint32_t g_panel_sleep_seq = 0;  // newest power-request version applied (under g_power_lock)
+// A dedicated lock serialises the ENTIRE validate-then-apply of a power request across all
+// panel input threads. It must not be g_lock: the applied callback calls hostlink::power(),
+// which itself takes g_lock. Without this, an older sleep could pass the version check,
+// release g_lock, be descheduled, then be applied AFTER a newer wake (which already passed
+// its own check) — leaving the panel dark despite the newer request.
+pthread_mutex_t g_power_lock = PTHREAD_MUTEX_INITIALIZER;
 uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position (this process)
 // Guest set_properties runs in children. The framebuffer-owning guest often serves the
 // panel; shm lets brightness() from any guest wake that process's IDPW path.
@@ -178,6 +190,7 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+      in.seq = w[3];  // ringer position version; other keys leave it 0
     } else if (magic == kStylusAttrMagic) {
       memcpy(&pen_pressure, &w[0], 4);
       memcpy(&pen_altitude, &w[1], 4);
@@ -201,6 +214,27 @@ void* touch_main(void* arg) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kSleepMagic) {
+      // Drive the built-in panel's power directly. This 'IDSL' frame sleeps the panel so the
+      // idle GPU host stops presenting frames while the guest keeps playing. w[1] is the
+      // host's ordered request version: drop an older one so a sleep applied late on this
+      // input thread cannot undo a wake the host issued after returning. seq==0 is an older
+      // host that sends no version. Guarded by the owner's callback: without an
+      // IOMobileFramebuffer client there is no panel to sleep.
+      const uint32_t seq = w[1];
+      // Validate the version AND apply the complete power state under one dedicated lock, so
+      // two input threads can never interleave "old sleep checked -> new wake applied -> old
+      // sleep applied". Do not hold g_lock across the callback: hostlink::power() takes g_lock.
+      // Any guest frame that must agree with the applied state (e.g. the POWER report) reads
+      // g_power, which the callback updates under g_lock before releasing this lock.
+      pthread_mutex_lock(&g_power_lock);
+      const bool stale = power_request_stale(seq, g_panel_sleep_seq);
+      if (!stale) {
+        g_panel_sleep_seq = seq;
+        if (void (*cb)(bool, uint32_t) = g_panel_sleep_cb.load()) cb(w[0] != 0, seq);
+      }
+      pthread_mutex_unlock(&g_power_lock);
       continue;
     } else if (magic == kCursorOptInMagic) {
       pthread_mutex_lock(&g_lock);
@@ -1712,6 +1746,10 @@ void power(bool on) {
   g_power = on;
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
+}
+
+void set_panel_sleep_callback(void (*callback)(bool sleep, uint32_t seq)) {
+  g_panel_sleep_cb.store(callback);
 }
 
 void sensor_interval(Sensor sensor, uint32_t us) {

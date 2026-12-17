@@ -228,8 +228,25 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
   which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
-  `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
-  and Android's media volume scales on top.
+  `AudioTrack`. The link follows the guest system, not the panel Activity: one process-wide
+  instance, acquired only for a confirmed boot and bound to that boot's generation and socket
+  path, keeps playing while iDroid is in the Android background or the screen is locked (the
+  guest itself keeps running under `BackgroundService`). The boot binding means a guest that
+  is exiting cannot retire a reader already captured for the boot replacing it. It is reused
+  across Activity recreation and replaced when the boot changes, so a restart or device switch
+  never leaves a stale reader. It is closed on every path that ends the guest process: clean
+  shut down/restart (`Kernel.onEnd` and `Kernel.watchEnd`), a crash (the process-identity-checked
+  part of `Kernel.watchEnd`, and the boot watcher, both retiring by boot identity), an app-side
+  restart such as shutting down on task removal (`Kernel.shutdown`), and a device switch
+  (`Kernel.switchTo`). Android's ring/silent switch is observed by `BackgroundService` on the
+  application context for the whole guest session, so it keeps following the guest even when
+  the panel Activity is destroyed while audio continues. The position is remembered
+  process-wide so a later connect handshake cannot replay a stale value; with no panel link,
+  it is delivered over a short control-only connection to the panel socket, without streaming
+  display frames. iOS controls its own volume with the volume keys, and Android's media volume
+  scales on top. An opt-in setting routes this track through the normal mixer so OEM effects
+  (Dolby, spatial audio) can attach; changing it rebuilds the live reader, and haptics follow
+  the current reader's latency so they stay in sync.
 - **Haptics (`HapticLink.java`).** iOS synthesizes its haptics as a waveform and plays it on an
   audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
   driver opens `/dev/idroid-haptic` while iOS runs that device, and `ikernel` connects it to

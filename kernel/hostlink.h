@@ -53,6 +53,11 @@
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
 //     gravity, as the accelerometer's), u32 0;
+//   guest display power: u32 'IDSL', u32 sleep (1: sleep, 0: wake), then zeros. Drives the
+//     built-in panel's power state directly (IOMobileFramebuffer's RequestPowerChange): while
+//     asleep iOS stops presenting frames, so the idle GPU host stops burning CPU, while audio
+//     and timers in the guest keep running. Unlike the 'IDKY' power key, this is not ignored by
+//     iDroid's no-lock-screen design.
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again;
@@ -120,6 +125,7 @@ struct Input {
   float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
   uint64_t time_ns;  // touch, stylus, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint32_t seq;  // ringer key: monotonic position version from the host, for ordering across sockets
 };
 using InputSink = void (*)(const Input&);
 
@@ -176,6 +182,19 @@ void power(bool on);
 // copies it into process-local state for IDPW.
 void init_brightness();
 void brightness(uint32_t slider);
+
+// Registered by the guest's IOMobileFramebuffer owner: applies an 'IDSL' display-power
+// request to the built-in panel (sleep/wake it). Null until that owner initializes.
+void set_panel_sleep_callback(void (*callback)(bool sleep, uint32_t seq));
+
+// Whether an incoming power request's version is stale relative to the newest one already
+// applied. Wrap-safe (32-bit signed subtraction), as this version counter increases for the
+// whole guest session. seq==0 is an older host that sends no version: always apply it.
+// Kept here so host tests exercise the exact predicate the input thread uses under
+// g_power_lock (validate-then-apply is serialised there, never split across connections).
+inline bool power_request_stale(uint32_t seq, uint32_t applied) {
+  return seq != 0 && applied != 0 && static_cast<int32_t>(seq - applied) <= 0;
+}
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);

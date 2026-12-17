@@ -50,6 +50,101 @@ final class AudioLink {
     private Thread thread;
     private android.content.Context app;
     private volatile int latencyMs;
+    // When the current unbroken run of real PCM output began (0 while silent). A track can
+    // flip active for a single notification burst; power saving needs sustained playback,
+    // so callers use this to tell a few frames of alert audio from a song that keeps playing.
+    private volatile long activeSinceMs;
+
+    /*
+     * The audio link follows the guest system, not the panel Activity. The guest keeps running
+     * in the background under BackgroundService (timers, notifications and audio all continue),
+     * so stopping this link in Activity.onStop left the guest playing into a closed pipe: no
+     * sound once the user switched to another app or locked the screen.
+     *
+     * One process-wide link is kept and reused across Activity recreation. It is bound to the
+     * boot that created it (its socket path): obtain() replaces it when that path changes, so a
+     * restart or a device switch can never leave a reader stuck on the old device's audio or two
+     * readers on the same socket. obtain() and stopLive() are synchronized: returning to the
+     * panel during startup cannot hand out a second reader for a boot already being served.
+     * The link is stopped only when the guest system actually ends (Kernel.onEnd, a failed boot,
+     * or a device switch).
+     */
+    private static AudioLink live;  // guarded by AudioLink.class
+    private File livePath;          // the boot's socket path this instance was created for
+    private int boot = Integer.MIN_VALUE;  // the generation whose guest this reader serves
+
+    /** The process-wide link for path, bound to the current boot's generation. */
+    static synchronized AudioLink obtain(android.content.Context app, File path) {
+        return obtain(app, path, Kernel.generation());
+    }
+
+    /**
+     * The process-wide link for path and boot. A reader is tied to the generation it was
+     * acquired for, so a guest that is on its way out can only retire its own reader — never
+     * one already captured for the boot that replaces it.
+     */
+    static synchronized AudioLink obtain(android.content.Context app, File path, int boot) {
+        AudioLink a = live;
+        if (a != null && a.isRunning() && path.equals(a.livePath)) {
+            // Same guest and same audio socket: a reconnect only advances the watcher
+            // generation (Kernel.boot on an inherited guest), it does not restart the guest.
+            // Keep the playing reader — stopping it here would tear down the track and cause
+            // an audible gap on every return. Just transfer ownership to the new generation
+            // so a later stopLive(generation) still retires this exact reader.
+            a.boot = boot;
+            return a;
+        }
+        if (a != null) a.stop();  // a stale link from a previous boot/device
+        a = new AudioLink();
+        a.livePath = path;
+        a.boot = boot;
+        live = a;
+        return a;
+    }
+
+    /** Stops and forgets the process-wide link when the guest system ends. */
+    static synchronized void stopLive() {
+        AudioLink a = live;
+        if (a == null) return;
+        live = null;  // forget first: a concurrent obtain() must not be handed a dying link
+        a.stop();
+    }
+
+    /**
+     * Retire the reader only if it still serves boot. An exiting guest must not stop a
+     * reader that has already been captured for the boot replacing it: that reader's start()
+     * would then find running == false and silently leave the new guest without sound.
+     */
+    static synchronized void stopLive(int boot) {
+        AudioLink a = live;
+        if (a == null || a.boot != boot) return;
+        live = null;
+        a.stop();
+    }
+
+    /**
+     * Rebuild a live link so a change to the effects preference takes effect on the current
+     * track, not only on the next boot. The old reader is stopped first (closing its socket),
+     * then a fresh one is created and started on the same boot's path: never two readers at once.
+     * No-op while the guest is off, when there is no track to change.
+     */
+    static void reapplyEffects(android.content.Context app) {
+        if (app == null) return;
+        java.io.File path = socketPath(app);
+        AudioLink a;
+        synchronized (AudioLink.class) {
+            a = live;
+            if (a == null || !a.isRunning() || !path.equals(a.livePath)) return;
+            live = null;
+            a.stop();
+        }
+        AudioLink next = obtain(app, path);
+        next.start(app, path);
+    }
+
+    private boolean isRunning() {
+        return running;
+    }
 
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
@@ -57,6 +152,46 @@ final class AudioLink {
      */
     int outputLatencyMs() {
         return latencyMs;
+    }
+
+    /**
+     * The latency accessor HapticLink binds to. It follows whichever link is currently live,
+     * so reapplyEffects() swapping the reader for a new one keeps haptics in sync with sound
+     * instead of reading zero from the retired instance.
+     */
+    static int liveLatencyMs() {
+        AudioLink a;
+        synchronized (AudioLink.class) { a = live; }
+        return a == null ? 0 : a.outputLatencyMs();
+    }
+
+    /**
+     * How long the live reader has been playing one unbroken stream of PCM, in ms; 0 when
+     * silent. Unlike a single latency sample this distinguishes a sustained stream from a
+     * one-off alert/notification burst, so background power saving only sleeps the guest's
+     * display when playback was already underway at the moment the panel left. (The display
+     * sleep is lossless — no HOME is injected — so an occasional misclassified game/video
+     * cannot interrupt playback.) Silence (the track draining) resets it.
+     */
+    static long liveContinuousPlaybackMs() {
+        AudioLink a;
+        synchronized (AudioLink.class) { a = live; }
+        if (a == null || a.latencyMs <= 0) return 0;
+        long since = a.activeSinceMs;
+        return since == 0 ? 0 : android.os.SystemClock.uptimeMillis() - since;
+    }
+
+    /**
+     * Identity of the current unbroken PCM run: the uptime at which it began, or 0 while
+     * silent. Power saving captures this when the panel leaves and requires the SAME run at
+     * confirmation time, so a later alert or a different track cannot authorise a prompt
+     * that was raised for playback which has since ended.
+     */
+    static long currentPlaybackRunMs() {
+        AudioLink a;
+        synchronized (AudioLink.class) { a = live; }
+        if (a == null || a.latencyMs <= 0) return 0;
+        return a.activeSinceMs;
     }
 
     /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
@@ -89,6 +224,7 @@ final class AudioLink {
             t = thread;
         }
         latencyMs = 0;
+        activeSinceMs = 0;
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
@@ -235,6 +371,7 @@ final class AudioLink {
                             }
                             trackActive = false;
                             latencyMs = 0;
+                            activeSinceMs = 0;
                             written = 0;
                             played = 0;
                             s.setSoTimeout(0);
@@ -264,6 +401,7 @@ final class AudioLink {
                         latencyMs = clampSyncMs(halLatencyMs + target * 1000 / rate);
                         track.play();
                         trackActive = true;
+                        if (activeSinceMs == 0) activeSinceMs = android.os.SystemClock.uptimeMillis();
                         int w = writeFully(track, buf, usable);
                         written += w / frame;
                         level = target;
@@ -318,6 +456,7 @@ final class AudioLink {
                 if (running) Log.d(TAG, "audio link reconnect", e);
             } finally {
                 latencyMs = 0;
+                activeSinceMs = 0;
                 synchronized (this) {
                     socket = null;
                 }

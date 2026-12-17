@@ -63,11 +63,24 @@ int g_touch_rotate = 0;
 
 namespace {
 std::atomic<bool>* g_panel_on;
+void swaps_blank();  // defined below in this anonymous namespace: stops presenting frames while the panel sleeps
+}
+
+// Applies an 'IDSL' display-power request. Mirrors IOMobileFramebuffer's selector 12
+// (RequestPowerChange): the panel's shared on/off flag flips, the host's power message
+// follows, and sleeping blanks the presented frames so the idle GPU host stops rendering.
+static void panel_sleep_request(bool sleep, uint32_t /*seq*/) {
+  if (!g_panel_on) return;
+  const bool on = !sleep;
+  g_panel_on->store(on, std::memory_order_release);
+  hostlink::power(on);
+  if (!on) swaps_blank();
 }
 
 void init_panel_power() {
   // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
   g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  hostlink::set_panel_sleep_callback(panel_sleep_request);
 }
 
 namespace {
@@ -2188,6 +2201,7 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
+uint32_t g_ringer_seq = 0;       // newest position version applied; orders packets across control sockets
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
@@ -3029,6 +3043,18 @@ void input_from_host(const hostlink::Input& in) {
       }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
+    // Ringer updates can arrive on different control sockets (foreground outbox vs. a
+    // background control connection), so their arrival order is not their change order.
+    // The host stamps each with a monotonic version in w[3]; drop any older one so a late
+    // NORMAL packet cannot undo a newer SILENT. seq==0 is an older host without versions:
+    // keep the legacy behaviour and rely on the position check alone.
+    // The first nonzero version establishes the baseline whatever its sign: a host whose
+    // uptime crossed the signed 32-bit boundary can still seed a fresh guest. Afterwards a
+    // wraparound-safe signed difference orders later changes. seq==0 is a legacy host.
+    if (in.seq != 0) {
+      if (g_ringer_seq != 0 && (int32_t)(in.seq - g_ringer_seq) <= 0) return;
+      g_ringer_seq = in.seq;
+    }
     // Only emit a HID transition when the switch actually moves: PanelLink sends the
     // current ringer position on every reconnect (such as reopening the app), and
     // re-enqueuing an unchanged position injects a spurious ringer event into iOS (#1103).

@@ -170,6 +170,7 @@ void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
 void sensor_interval(Sensor, uint32_t) {}
+void set_panel_sleep_callback(void (*)(bool, uint32_t)) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 static void (*g_changed_hook)() = nullptr;
 void changed(bool) {
@@ -2128,6 +2129,28 @@ int main() {
     }
     expect("surface_props rejects negative/out-of-range extended pixel counts",
            all_bad_rejected && iosurface::g_surface_create_calls == calls_before ? 1 : 0, 1);
+  }
+
+  // Power-request version ordering (background power saving). A sleep applied late on one
+  // panel input thread must never undo a newer wake from another connection: the input loop
+  // validates and applies under g_power_lock using this exact predicate.
+  {
+    using hostlink::power_request_stale;
+    // A legacy host with no version is always applied.
+    expect("power seq: version 0 never stale", power_request_stale(0, 0), 0);
+    expect("power seq: version 0 never stale vs applied", power_request_stale(0, 183412), 0);
+    // Baseline: the first real version establishes itself.
+    expect("power seq: first version applies", power_request_stale(1, 0), 0);
+    // A delayed sleep (older seq) arriving after a wake (newer seq) is dropped.
+    expect("power seq: old sleep after new wake is stale",
+           power_request_stale(183412, 183413), 1);
+    expect("power seq: equal version is stale", power_request_stale(183413, 183413), 1);
+    // A newer wake always wins, including after wraparound past INT32_MAX.
+    expect("power seq: newer wake applies", power_request_stale(183414, 183413), 0);
+    expect("power seq: wraparound newer applies",
+           power_request_stale(0x7fffffffu + 2u, 0x7fffffffu), 0);
+    expect("power seq: wraparound old is stale",
+           power_request_stale(0x7fffffffu, 0x7fffffffu + 2u), 1);
   }
 
   test_package_service(root);

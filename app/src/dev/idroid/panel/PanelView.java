@@ -1673,6 +1673,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         post(() -> {
             if (source == link) keepScreenOn(panelOn);
         });
+        // A guest that reports its display off while we still own a sleep (e.g. it applied a
+        // delayed IDSL after a wake attempt failed) gets one more chance to be woken. No-op
+        // unless BackgroundPowerSave actually has an owner for this path, so a normal iOS
+        // auto-lock with no owner is left alone.
+        if (!on) BackgroundPowerSave.retryWake(getContext().getApplicationContext());
     }
 
     /** Whether iOS's screen is on (its side button, Auto-Lock). */
@@ -1794,6 +1799,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) { q = quarterTurns; }
             source.setDisplayQuarterTurns(q);
             postDelayed(next, readyAtLatest);
+            // A guest that reconnects after the panel came back may still be dark from a wake
+            // that failed while it was unreachable. Now that the control path is live again,
+            // discharge any sleep we still own (no-op unless BackgroundPowerSave has an owner).
+            // retryWake skips while the user is on the Android side, so this cannot undo sleep.
+            BackgroundPowerSave.retryWake(getContext().getApplicationContext());
         }
         if (!isConnected) {
             DisplayLink.cursorPos(this, 0, 0, 0, 0, 0, 0, false);

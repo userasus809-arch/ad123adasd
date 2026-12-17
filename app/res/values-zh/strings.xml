@@ -233,6 +233,16 @@
     <string name="settings_audio_effects">系统音效</string>
     <string name="settings_audio_effects_on">让客体音频走普通混音路径，使设备有机会应用系统音效（如杜比全景声 / 空间音频，视设备与耳机支持而定），可能提升音质；若发现铃声与振动不同步可关闭</string>
     <string name="settings_audio_effects_off">低延迟路径（默认），保持铃声与振动同步</string>
+    <string name="settings_powersave">后台听歌省电</string>
+    <string name="settings_powersave_on">在 iOS 放歌时切回安卓，会弹出提示，由你点按确认后按 HOME 让前台应用退到后台、让客体屏幕休眠，减少渲染开销以省电（实际效果因设备而异），音乐继续播放不中断；不会自动把任何应用退到后台。</string>
+    <string name="settings_powersave_off">切回安卓时保持客体屏幕常亮（默认）</string>
+    <string name="settings_powersave_auto">自动休眠（仅听歌）</string>
+    <string name="settings_powersave_auto_on">我只用客体听音乐，不玩游戏也不看视频 —— 切回安卓时自动让应用退到后台并休眠屏幕，无需每次确认。</string>
+    <string name="settings_powersave_auto_off">关闭（推荐）：每次切回安卓都通过通知询问确认。开启下方的自动休眠后，切回安卓将不再询问，直接让应用退到后台。</string>
+    <string name="settings_powersave_auto_active">在 iOS 放歌时切回安卓，让应用退到后台并让客体屏幕休眠，减少渲染开销以省电（效果因设备而异），音乐继续播放不中断；触发方式由下方「自动休眠」决定。</string>
+    <string name="powersave_channel">后台省电</string>
+    <string name="powersave_notif_title">放歌时省电</string>
+    <string name="powersave_notif_text">点按让客体应用退到后台并休眠屏幕，音乐继续播放。</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
     <string name="camera_permission_off">请在 Android 的 iDroid 应用设置中允许使用相机。</string>

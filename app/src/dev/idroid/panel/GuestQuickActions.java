@@ -48,6 +48,11 @@ final class GuestQuickActions {
         prefs = activity.getSharedPreferences("panel", Context.MODE_PRIVATE);
     }
 
+    /** Whether our own quick-actions dialog currently covers the guest surface. */
+    boolean isShowing() {
+        return dialog != null && dialog.isShowing();
+    }
+
     void setActive(boolean active) {
         this.active = active;
         if (active) prefs.registerOnSharedPreferenceChangeListener(changed);
