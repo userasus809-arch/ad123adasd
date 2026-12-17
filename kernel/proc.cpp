@@ -160,8 +160,7 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
-  std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
-                                   // so forks and other processes read pid 1's live value)
+  std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -176,6 +175,8 @@ struct Table {
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
+static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
+static_assert(sizeof(std::atomic<MemoryPressure>) == sizeof(std::atomic<int32_t>));
 Table* g;
 int g_self = 0;  // slot (== task) of this process
 
@@ -405,7 +406,7 @@ uint8_t tweak_daemon(const char* gpath) {
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
-  g->mem_level = 80;  // until the first pressure look, as this level always answered
+  g->pressure.store({80, false});  // until the first pressure sample
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
   shared_slot("loopback", sizeof(shm::Lock));
@@ -927,7 +928,9 @@ void on_exit(int status) {
 // (widget and poster .appex processes, which launchd starts again when asked) below 12%,
 // and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
 // DNS daemons), active camera capture, and foreground apps are never shed.
-int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
+MemoryPressure memory_pressure() {
+  return g ? g->pressure.load() : MemoryPressure{80, false};
+}
 
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
@@ -1074,7 +1077,7 @@ void shed_under_pressure() {
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+  long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;
   if (FILE* f = fopen("/proc/meminfo", "re")) {
     char line[128];
@@ -1086,10 +1089,12 @@ void shed_under_pressure() {
     }
     fclose(f);
   }
-  if (total_kb <= 0) return;
-  long pct = avail_kb * 100 / total_kb;
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
+  const auto pressure = memory_pressure().sample(total_kb, avail_kb);
+  if (pressure.incomplete) {
+    g->pressure.store(pressure);
+    return;
+  }
+  const long pct = pressure.level;
 
   // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
   // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
@@ -1109,7 +1114,7 @@ void shed_under_pressure() {
     }
   }
   const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
+  g->pressure.store({static_cast<int16_t>(shed_tier0 && pct >= 20 ? 20 : pct), false});
   if (!shed_tier0) return;
   const bool severe = pct < levels.severe_pct;
 
@@ -1173,7 +1178,7 @@ void shed_under_pressure() {
         shed[free_slot].at_ns = now;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+           victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb);
     }
   }
 }

@@ -104,7 +104,18 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe insi
 void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
-int32_t memorystatus_level();
+// Publish the percentage and the validity of the latest poll together.
+struct MemoryPressure {
+  int16_t level;
+  bool incomplete;
+
+  MemoryPressure sample(long total_kb, long avail_kb) const {
+    if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return {level, true};
+    return {static_cast<int16_t>(static_cast<__int128>(avail_kb) * 100 / total_kb), false};
+  }
+};
+MemoryPressure memory_pressure();
+inline int32_t memorystatus_level() { return memory_pressure().level; }
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
