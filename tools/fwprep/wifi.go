@@ -73,30 +73,6 @@ func syncWifiService(root string, enable bool) error {
 	}
 
 	if enable {
-		staleIDs := map[string]bool{}
-		for k, v := range services {
-			if k == wifiServiceID || k == wanServiceID {
-				continue
-			}
-			if sm, ok := v.(map[string]any); ok {
-				if ifm, ok := sm["Interface"].(map[string]any); ok {
-					if dn, ok := ifm["DeviceName"].(string); ok && (dn == "en0" || dn == "en1") {
-						staleIDs[k] = true
-					}
-				}
-			}
-		}
-		if len(staleIDs) > 0 {
-			setSvc, _ := netMap["Service"].(map[string]any)
-			for sid := range staleIDs {
-				delete(services, sid)
-				if setSvc != nil {
-					delete(setSvc, sid)
-				}
-			}
-			changed = true
-		}
-
 		ensureNetService := func(svcID, devName, hw, userLabel string) {
 			svc, _ := services[svcID].(map[string]any)
 			if svc == nil {
@@ -185,7 +161,7 @@ func syncWifiService(root string, enable bool) error {
 		newOrder := make([]any, 0, len(curOrder)+2)
 		newOrder = append(newOrder, wanServiceID, wifiServiceID)
 		for _, item := range curOrder {
-			if s, ok := item.(string); ok && (s == wanServiceID || s == wifiServiceID || staleIDs[s]) {
+			if s, ok := item.(string); ok && (s == wanServiceID || s == wifiServiceID) {
 				continue
 			}
 			newOrder = append(newOrder, item)
