@@ -128,10 +128,10 @@ ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,
 // then 1), or -1 when it is not shed at that level.
 int shed_tier(const char* path, long pct, const ShedLevels& levels);
-// Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
-// and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
-bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
-                       int tier0_appex_count);
+// Maximum processes to shed this tick given host memory and the live count of
+// restartable widget, poster and wallpaper extensions. Zero leaves them alone.
+int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                int early_appex);
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
