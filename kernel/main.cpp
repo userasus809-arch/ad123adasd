@@ -18,6 +18,7 @@
 #include "battery.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "device_id.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
@@ -219,6 +220,10 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  // Load or generate the installation's persistent device identity once before the first fork
+  // so IOKit, gethostuuid(), network interfaces, and kern.bootsessionuuid all agree.
+  device_id::init();
+  if (!scratch) device_id::sync_mobilegestalt_cache(root);
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.

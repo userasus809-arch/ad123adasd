@@ -34,6 +34,7 @@ EXPECTED_HOST_ORDER = [
     "msgtest",
     "memobjtest",
     "identitytest",
+    "deviceidtest",
     "iokittest",
     "scalertest",
     "signtest",
