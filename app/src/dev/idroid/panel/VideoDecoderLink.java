@@ -232,6 +232,16 @@ final class VideoDecoderLink implements Closeable {
 
     static MediaCodec decoder(MediaFormat format, String mime, boolean tenBit) throws IOException {
         String name = select(format, mime, tenBit);
+        // AVC can crop its last 16-line macroblock row. Probe the coded height
+        // only if the visible size was refused, then still require an exact crop.
+        if (name == null && MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)) {
+            int height = format.getInteger(MediaFormat.KEY_HEIGHT);
+            int codedHeight = (height + 15) & ~15;
+            if (height != codedHeight) {
+                format.setInteger(MediaFormat.KEY_HEIGHT, codedHeight);
+                name = select(format, mime, tenBit);
+            }
+        }
         if (name != null) return MediaCodec.createByCodecName(name);
         if (tenBit) Log.w(TAG, "No hardware HEVC decoder with advertised P010 output");
         throw new IOException("No compatible hardware decoder");
