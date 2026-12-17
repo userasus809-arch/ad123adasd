@@ -103,6 +103,8 @@
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+#include "surface_writes.hpp"
+#include "queue_waiters.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -341,7 +343,7 @@ struct SurfaceBlock {
   uint64_t cpu_gen = 0;                 // its count of read-write CPU locks
   bool syncing = false;                 // a CPU lock of it is making its pages current
   bool written = false;                 // a command buffer wrote it since the pages were last made current
-  std::vector<std::pair<uint64_t, uint64_t>> writes;  // (queue, seqno) of the buffers that write it, not retired
+  SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
 };
 
 // A shared event's port, by its name: what the kext keeps of one (RgfxPortName), and the
@@ -1107,7 +1109,6 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      bool completed = false;
       std::vector<std::string> deferred_logs;
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -1118,7 +1119,8 @@ class Host {
             uint64_t producer = load64(complete + kProducer);
             if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
-            completed |= note_completed(*c, q, complete, producer, &deferred_logs);
+            const bool moved = note_completed(*c, q, complete, producer, &deferred_logs);
+            if (moved) queue_waiters_.completed(q.create.obj_id, q.completed);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
               c->wakes++;
@@ -1128,7 +1130,6 @@ class Host {
           if (client_woke) c->wakes_changed.notify_all();
         }
       }
-      if (completed) queues_changed_.notify_all();
       for (const std::string& line : deferred_logs) say("%s", line.c_str());
     }
   }
@@ -1466,6 +1467,7 @@ class Host {
       std::unique_lock<std::mutex> hold(lock_);
       if (!c->closed) {
         c->closed = true;
+        queue_waiters_.cancel(c->id);
         closer = true;
         c->wakes_changed.notify_all();
         deferred_changed_.notify_all();
@@ -1492,7 +1494,7 @@ class Host {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       blocks.swap(c.blocks);
-      if (!queues.empty()) queues_changed_.notify_all();
+      if (!queues.empty()) queue_waiters_.removed();
       had = c.has_context;
     }
     if (!had) return;
@@ -1615,7 +1617,7 @@ class Host {
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
       if (it == c.queues.end()) return false;
       c.queues.erase(it);
-      queues_changed_.notify_all();
+      queue_waiters_.removed();
     }
     RgfxObjectDestroy destroy = {};
     destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -1839,7 +1841,7 @@ class Host {
           });
           if (rm != c.queues.end()) {
             c.queues.erase(rm, c.queues.end());
-            queues_changed_.notify_all();
+            queue_waiters_.removed();
           }
         }
         // Given out again once the device has answered its release OK.
@@ -1907,7 +1909,7 @@ class Host {
                                  [&](const Queue& q) { return q.create.obj_id == open.obj_id; });
           if (it != c.queues.end()) {
             c.queues.erase(it);
-            queues_changed_.notify_all();
+            queue_waiters_.removed();
           }
         } else {
           apply_placement();
@@ -2047,8 +2049,8 @@ class Host {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
           constexpr uint32_t kShaderRead = 1;
-          if (texture.desc.usage == kShaderRead)
-            wait_for_surface_writers(c.context, texture.iosurface_id);
+          if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, texture.iosurface_id, gone))
+            return kIOReturnAborted;  // no view was posted
         }
         bool deferred = false, shared_hit = false;
         RgfxPipelineReflection kept = {};
@@ -2315,19 +2317,15 @@ class Host {
           auto it = surfaces_.find(static_cast<uint32_t>(pair[1]));
           if (it == surfaces_.end() || it->second.offset != pair[0]) continue;
           it->second.written = true;
-          it->second.writes.emplace_back(words[0], words[1]);
+          surface_writes_.add(it->second.writes, words[0], words[1]);
         }
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(surface_lock_);
-        for (auto& [id, b] : surfaces_)
-          b.writes.erase(std::remove_if(b.writes.begin(), b.writes.end(),
-                                        [&](const auto& w) { return w.first == in[0] && w.second <= in[1]; }),
-                         b.writes.end());
-        // Writers wait on queues_changed_. Preserve the incidental wakes that let surface_block
-        // notice a disconnect and surfaces_release_unheld notice a new holder while syncing.
+        surface_writes_.retire(in[0], in[1]);
+        // Keep current lifetime/disconnect progress wakes separate from writer targeting.
         if (surface_retire_waiters_) surface_changed_.notify_all();
         return kIOReturnSuccess;
       }
@@ -2944,31 +2942,53 @@ class Host {
   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
   // is gone.
   bool still_runs(uint64_t queue, uint64_t seqno) {
-    for (auto& [id, c] : clients_)
+    // QueueCreate admits only IDs in the owning context's range.
+    const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+    for (auto& [id, c] : clients_) {
+      if (c->context != context) continue;
       for (const Queue& q : c->queues)
         if (q.create.obj_id == queue) return q.completed < seqno;
+    }
     return false;
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
   // render pass finishes. The two queues do not order the first sample after that write.
-  void wait_for_surface_writers(uint32_t context, uint32_t surface) {
-    std::vector<std::pair<uint64_t, uint64_t>> writes;
+  template <typename Gone>
+  bool wait_for_surface_writers(const Client& c, uint32_t surface, Gone gone) {
+    SurfaceWrites::Targets targets;
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
-      if (it == surfaces_.end()) return;
+      if (it == surfaces_.end()) return true;
       for (const auto& w : it->second.writes)
-        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context) writes.push_back(w);
+        if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) targets.add(w);
     }
-    if (writes.empty()) return;
+    if (targets.empty()) return true;
     std::unique_lock<std::mutex> queues(lock_);
-    const bool ready = queues_changed_.wait_for(queues, std::chrono::milliseconds(500), [&] {
-      return std::none_of(writes.begin(), writes.end(), [&](const auto& w) {
-        return still_runs(w.first, w.second);
-      });
-    });
-    if (!ready) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(500);
+    constexpr auto kPeerCheck = std::chrono::milliseconds(100);
+    auto next_check = start + kPeerCheck;
+    for (;;) {
+      if (c.closed) return false;
+      auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+      if (!pending || std::chrono::steady_clock::now() >= deadline) {
+        if (pending) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+        // Completion can beat detach and the periodic peer check. Honor the
+        // dispatch's watched peer before posting a view for a blocked reader.
+        queues.unlock();
+        return !gone();
+      }
+      queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_check), c.id);
+      // If all connections are busy, no sibling may have reached detach yet.
+      if (std::chrono::steady_clock::now() >= next_check) {
+        queues.unlock();
+        if (gone()) return false;
+        queues.lock();
+        next_check = std::chrono::steady_clock::now() + kPeerCheck;
+      }
+    }
   }
 
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
@@ -3072,6 +3092,7 @@ class Host {
         if (r == kIOReturnSuccess && ++surfaces_refused_ <= 8)
           say("surface %u: the device refused its pages (status %u): it is copied", surface, status);
         // (One not answered may be the device's yet: its block is not given out again.)
+        surface_writes_.forget(surfaces_.at(surface).writes);
         surfaces_.erase(surface);
         surface_changed_.notify_all();
         hold.unlock();
@@ -3157,6 +3178,7 @@ class Host {
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
         surfaces_by_offset_.erase(offset);
+        surface_writes_.forget(surfaces_.at(surface).writes);
         surfaces_.erase(surface);
       }
       surface_changed_.notify_all();
@@ -3260,12 +3282,15 @@ class Host {
     hold.unlock();
     int32_t result = kIOReturnSuccess;
     if (!writes.empty()) {
+      SurfaceWrites::Targets targets;
+      for (const auto& w : writes) targets.add(w);
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
       constexpr auto kQueuePeerCheck = std::chrono::milliseconds(100);
       auto next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
       std::unique_lock<std::mutex> queues(lock_);
-      while (result == kIOReturnSuccess &&
-             std::any_of(writes.begin(), writes.end(), [&](const auto& w) { return still_runs(w.first, w.second); })) {
+      while (result == kIOReturnSuccess) {
+        auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+        if (!pending) break;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
           if (++surface_waits_out_ <= 8)
@@ -3273,7 +3298,7 @@ class Host {
                 surface);
           break;
         }
-        queues_changed_.wait_until(queues, std::min(deadline, next_qcheck));
+        queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_qcheck));
         if (std::chrono::steady_clock::now() >= next_qcheck) {
           queues.unlock();
           const bool is_gone = peer_gone(fd);
@@ -3300,11 +3325,7 @@ class Host {
       if (result == kIOReturnSuccess) {
         if (written) ++surface_downloads_;
         // The writes waited for are done with.
-        now.writes.erase(std::remove_if(now.writes.begin(), now.writes.end(),
-                                        [&](const auto& w) {
-                                          return std::find(writes.begin(), writes.end(), w) != writes.end();
-                                        }),
-                         now.writes.end());
+        surface_writes_.downloaded(now.writes, writes);
         if (!read_only) store64(region_ + now.offset + kSurfaceGenAt, ++now.cpu_gen);
       } else if (written) {
         now.written = true;
@@ -3699,7 +3720,7 @@ class Host {
 
   std::mutex lock_;  // all below, and every Client
   std::unordered_map<uint64_t, Client*> conn_clients_;  // peer watch id -> attached client
-  std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
+  QueueWaiters queue_waiters_;  // CPU locks and cross-context reads
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::condition_variable deferred_changed_;
   std::map<uint64_t, Waiter> waiters_;
@@ -3741,6 +3762,7 @@ class Host {
   // Selector 8 only knows the offset. Map nodes stay put from successful creation
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
+  SurfaceWrites surface_writes_;
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
