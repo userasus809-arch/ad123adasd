@@ -88,8 +88,69 @@ public class GpuDriverTest {
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
+    private static void checkDriverOrder() {
+        List<Gpu.Driver> bundled = Arrays.asList(
+                Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK);
+        // Auto tries the device's own driver first on a first boot or after a stale record.
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                java.util.Collections.emptyList(), "current")
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK)))
+            throw new AssertionError("auto system first");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                Arrays.asList("panvk", "old"), "current")
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK)))
+            throw new AssertionError("stale PanVK record");
+        // A driver that took the device with this package and system goes first, PanVK included.
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                Arrays.asList("panvk", "current"), "current")
+                .equals(Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP)))
+            throw new AssertionError("remembered PanVK");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                Arrays.asList("panvk", "current", "small"), "current")
+                .equals(Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP)))
+            throw new AssertionError("remembered PanVK with a saved mode");
+        // The remembered reduced mode still becomes the first attempt on the next boot.
+        List<Gpu.Attempt> rememberedPanvk = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                        Arrays.asList("panvk", "current", "small"), "current"),
+                true, false);
+        Gpu.promoteRemembered(rememberedPanvk, Arrays.asList("panvk", "current", "small"), "current");
+        checkAttempt(rememberedPanvk.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        // A stale record does not promote a reduced mode over the device's own driver.
+        List<Gpu.Attempt> stalePanvk = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                        Arrays.asList("panvk", "old", "small"), "current"),
+                true, false);
+        Gpu.promoteRemembered(stalePanvk, Arrays.asList("panvk", "old", "small"), "current");
+        checkAttempt(stalePanvk.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.PANVK, false,
+                Arrays.asList("system", "current"), "current")
+                .equals(Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP)))
+            throw new AssertionError("chosen PanVK");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.SYSTEM, true,
+                Arrays.asList("panvk", "current"), "current")
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK)))
+            throw new AssertionError("chosen system");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, true,
+                java.util.Collections.emptyList(), "current")
+                .equals(Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK)))
+            throw new AssertionError("Turnip SoC preference");
+        if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, true,
+                Arrays.asList("panvk", "current", "small"), "current")
+                .equals(Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK)))
+            throw new AssertionError("Turnip SoC preference over remembered PanVK");
+
+        // Auto offers PanVK only on a Mali kbase (or when the user chose it), and never
+        // without a packaged driver.
+        if (!Gpu.includePanvk(true, true, Gpu.DriverMode.AUTO)) throw new AssertionError("Mali auto");
+        if (Gpu.includePanvk(true, false, Gpu.DriverMode.AUTO)) throw new AssertionError("non-Mali auto");
+        if (!Gpu.includePanvk(true, false, Gpu.DriverMode.PANVK)) throw new AssertionError("chosen PanVK");
+        if (Gpu.includePanvk(false, true, Gpu.DriverMode.AUTO)) throw new AssertionError("unpackaged PanVK");
+    }
+
     public static void main(String[] args) throws Exception {
         checkAttempts();
+        checkDriverOrder();
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
                 || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()

@@ -69,6 +69,7 @@ final class Gpu {
     enum DriverMode {
         AUTO(R.string.settings_gpu_driver_auto),
         TURNIP(R.string.settings_gpu_driver_turnip),
+        PANVK(R.string.settings_gpu_driver_panvk),
         SYSTEM(R.string.settings_gpu_driver_system);
 
         private static final String PREF = "gpu_driver_mode";
@@ -419,42 +420,82 @@ final class Gpu {
         return new File(libs, lib).exists();
     }
 
+    /** ARM Mali's kbase kernel interface, the node PanVK loads against; no SoC name needed. */
+    static boolean hasMaliKbase() {
+        return new File("/dev/mali0").exists() || new File("/dev/mali").exists();
+    }
+
+    /** The driver choices this package carries, in the order Settings offers them. */
+    static List<DriverMode> driverModes(Context c) {
+        List<DriverMode> modes = new ArrayList<>();
+        modes.add(DriverMode.AUTO);
+        if (hasDriver(c, Driver.TURNIP)) modes.add(DriverMode.TURNIP);
+        if (hasDriver(c, Driver.PANVK)) modes.add(DriverMode.PANVK);
+        modes.add(DriverMode.SYSTEM);
+        return modes;
+    }
+
+    static boolean carriesBundledDriver(Context c) {
+        return hasDriver(c, Driver.TURNIP) || hasDriver(c, Driver.PANVK);
+    }
+
     /**
-     * The drivers to try, in order: the device's own first, then bundled Mesa drivers
-     * (Turnip, PanVK); whichever last succeeded with this package and system (or Turnip
-     * when macOS lost the system GPU early) goes first.
+     * The drivers to try, in order. On a first boot or after the package or system changes,
+     * Auto tries the device's own driver first, so a usable system driver is not passed over
+     * for PanVK; PanVK is offered only where Mali's kbase exists or where the user chose it.
+     * Turnip is preferred on the SoC named in preferTurnipSoc, and whichever driver last took
+     * the device (with this package and system) goes first, PanVK included.
      */
     private static List<Driver> drivers(Context c, File home) {
         List<Driver> available = new ArrayList<>();
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
-        if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
         DriverMode pref = DriverMode.current(c);
-        if (pref == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
-            available.remove(Driver.TURNIP);
-            available.add(0, Driver.TURNIP);
-            return available;
-        }
-        if (pref == DriverMode.SYSTEM) {
-            return available;
-        }
+        if (includePanvk(hasDriver(c, Driver.PANVK), hasMaliKbase(), pref))
+            available.add(Driver.PANVK);
         String currentStamp = stamp(c);
-        if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
-            available.remove(Driver.TURNIP);
-            available.add(0, Driver.TURNIP);
-        } else if (home != null) {
-            List<String> saved = Kernel.lines(new File(home, DRIVER));
-            if (saved.size() >= 2 && currentStamp.equals(saved.get(1))) {
-                for (Driver d : available) {
-                    if (d.id.equals(saved.get(0))) {
-                        available.remove(d);
-                        available.add(0, d);
-                        break;
-                    }
+        boolean preferTurnip = available.contains(Driver.TURNIP)
+                && preferTurnip(home, currentStamp, Device.current(c));
+        List<String> saved = home != null
+                ? Kernel.lines(new File(home, DRIVER))
+                : Collections.emptyList();
+        return orderDrivers(available, pref, preferTurnip, saved, currentStamp);
+    }
+
+    /**
+     * Whether PanVK is offered: in Auto only on a Mali kbase, where PanVK can load; an
+     * explicit PanVK choice still tries a packaged driver.
+     */
+    static boolean includePanvk(boolean packaged, boolean maliKbase, DriverMode mode) {
+        return packaged && (maliKbase || mode == DriverMode.PANVK);
+    }
+
+    /**
+     * Applies the user's driver choice, the Turnip SoC preference and the last driver that
+     * took the device, in that order. Returns a new list; the inputs are not modified.
+     */
+    static List<Driver> orderDrivers(List<Driver> available, DriverMode pref, boolean preferTurnip,
+                                     List<String> saved, String currentStamp) {
+        List<Driver> order = new ArrayList<>(available);
+        if (pref == DriverMode.SYSTEM) return order;
+        Driver chosen = pref == DriverMode.TURNIP ? Driver.TURNIP
+                : pref == DriverMode.PANVK ? Driver.PANVK : null;
+        if (chosen != null && order.remove(chosen)) {
+            order.add(0, chosen);
+            return order;
+        }
+        if (preferTurnip && order.remove(Driver.TURNIP)) {
+            order.add(0, Driver.TURNIP);
+        } else if (saved.size() >= 2 && currentStamp.equals(saved.get(1))) {
+            for (Driver d : order) {
+                if (d.id.equals(saved.get(0))) {
+                    order.remove(d);
+                    order.add(0, d);
+                    break;
                 }
             }
         }
-        return available;
+        return order;
     }
 
     static List<String> hostFlags(File home) {

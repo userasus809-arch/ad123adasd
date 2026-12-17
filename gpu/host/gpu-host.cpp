@@ -384,6 +384,11 @@ struct Client {
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
 };
 
+// How long a present waits for its picture before it goes on without it.
+constexpr int kPresentDrawnMs = 50;
+// PanVK submits in bursts, so a frame's picture can arrive after the default wait.
+constexpr int kPresentDrawnPanVkMs = 250;
+
 class Host {
  public:
   // The listener handles the scan so reading /proc never holds up a present.
@@ -395,6 +400,8 @@ class Host {
   void apply_placement() {
     perf_.apply_placement(g_frame_hint && placement_fd_ >= 0 ? &frame_hint_ : nullptr);
   }
+  // Sets how long a present waits for its picture before the frame is left to the caller.
+  void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
 
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
@@ -3521,7 +3528,7 @@ class Host {
     display_out_->note_presented();
     const uint64_t seqno = stage.posted(post_present(surface));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(present_drawn_ms_),
                            [&] { return pending->second != CopyState::kPending; });
     const CopyState state = pending->second;
     if (frame) {
@@ -3534,7 +3541,7 @@ class Host {
     if (drawn)
       *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
+      say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, present_drawn_ms_,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
     // Placement also needs the measured work when performance hints are disabled.
@@ -3747,8 +3754,8 @@ class Host {
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
-  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
+  int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
@@ -3824,6 +3831,10 @@ static void exit_on_sigterm() {
 // (vulkan_adapt.c): a 1.1 or 1.2 driver (Mali-G78's r38p0 on the Exynos 2100, 1.1) is shown
 // to the runtime as a 1.3 driver, with what 1.3 made core done through its extensions or by the
 // adapter.
+//
+// Extension overrides (IDROID_VULKAN_HIDE_EXTENSIONS or IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1)
+// load the same shim without a custom driver or adapter, so the normal system driver's
+// extensions can be filtered too.
 static bool use_driver(const char* dir, bool adapt) {
   char exe[4096];
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -3842,7 +3853,8 @@ static bool use_driver(const char* dir, bool adapt) {
   if (adapt) setenv("IDROID_VULKAN_ADAPT", "1", 1);
   setenv("LD_PRELOAD", shim.c_str(), 1);
   if (!dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
-    fprintf(stderr, "gpu-host: %s: %s\n", dir ? "--driver" : "--adapt", dlerror());
+    fprintf(stderr, "gpu-host: %s: %s\n",
+            dir ? "--driver" : adapt ? "--adapt" : "extension filter", dlerror());
     return false;
   }
   if (dir) fprintf(stderr, "gpu-host: Vulkan through the driver in %s\n", driver.c_str());
@@ -3864,6 +3876,26 @@ static void start_binder_pool() {
   if (start) start();
 }
 
+// True when an extension-filter override is explicitly requested.
+static bool extension_filter_requested() {
+  const char* list = getenv("IDROID_VULKAN_HIDE_EXTENSIONS");
+  for (const char* p = list; p && *p; p++) {
+    if (*p != ',' && *p != ' ' && *p != '\t') return true;
+  }
+  const char* feedback = getenv("IDROID_VULKAN_HIDE_FEEDBACK_LOOP");
+  return feedback && *feedback && strcmp(feedback, "0") != 0;
+}
+
+// Parses a positive wait in milliseconds; false on a malformed or out-of-range value.
+static bool parse_wait_ms(const char* text, int* out) {
+  if (!text || !*text) return false;
+  char* end = nullptr;
+  long value = strtol(text, &end, 10);
+  if (!end || *end || value <= 0 || value > 60000) return false;
+  *out = static_cast<int>(value);
+  return true;
+}
+
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
@@ -3872,6 +3904,7 @@ int main(int argc, char** argv) {
   bool adapt = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
+  int present_wait_ms = 0;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -3905,6 +3938,11 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--adapt")) {
       adapt = true;
+    } else if (!strcmp(argv[arg], "--present-wait-ms")) {
+      if (arg + 1 >= argc || !parse_wait_ms(argv[++arg], &present_wait_ms)) {
+        fprintf(stderr, "gpu-host: --present-wait-ms takes a positive number of milliseconds\n");
+        return 2;
+      }
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
@@ -3916,7 +3954,7 @@ int main(int argc, char** argv) {
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--driver DIR] [--adapt] SOCKET\n"
+            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3934,12 +3972,26 @@ int main(int argc, char** argv) {
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
+            "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
+            "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }
+  if (present_wait_ms <= 0) {
+    const char* env = getenv("IDROID_PRESENT_WAIT_MS");
+    if (env && *env && !parse_wait_ms(env, &present_wait_ms)) {
+      fprintf(stderr, "gpu-host: IDROID_PRESENT_WAIT_MS takes a positive number of milliseconds\n");
+      return 2;
+    }
+  }
+  if (present_wait_ms <= 0) {
+    const char* name = getenv("IDROID_VULKAN_DRIVER_NAME");
+    present_wait_ms = name && !strcmp(name, "libvulkan_panfrost.so")
+        ? kPresentDrawnPanVkMs : kPresentDrawnMs;
+  }
   const char* path = argv[arg];
-  if ((driver || adapt) && !use_driver(driver, adapt)) return 1;
+  if ((driver || adapt || extension_filter_requested()) && !use_driver(driver, adapt)) return 1;
   signal(SIGPIPE, SIG_IGN);
   sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
@@ -3971,6 +4023,7 @@ int main(int argc, char** argv) {
   start_binder_pool();
   static Host host;
   static DisplayOut display(say);
+  host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);
