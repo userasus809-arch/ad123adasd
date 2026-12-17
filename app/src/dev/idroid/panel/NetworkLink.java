@@ -466,6 +466,58 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         while (!Thread.currentThread().isInterrupted()) {
             try (LocalSocket client = server.accept()) {
                 int sel = client.getInputStream().read();
+                if (sel == 2) {
+                    // Resolve IPv4 on the selected en1 Network via Network.getAllByName()
+                    // so Android Private DNS / DoT / VPN DNS policies are preserved.
+                    java.io.InputStream in = client.getInputStream();
+                    int hi = in.read();
+                    int lo = in.read();
+                    int len = (hi >= 0 && lo >= 0) ? ((hi << 8) | lo) : -1;
+                    ByteArrayOutputStream resp = new ByteArrayOutputStream(18);
+                    if (len > 0 && len <= 255) {
+                        byte[] hostBytes = new byte[len];
+                        int got = 0;
+                        while (got < len) {
+                            int r = in.read(hostBytes, got, len - got);
+                            if (r <= 0) break;
+                            got += r;
+                        }
+                        if (got == len) {
+                            String host = new String(hostBytes, StandardCharsets.UTF_8);
+                            Network target = selectBindNetwork(1);
+                            if (target != null) {
+                                try {
+                                    InetAddress[] addrs = target.getAllByName(host);
+                                    ByteArrayOutputStream v4 = new ByteArrayOutputStream(16);
+                                    int count = 0;
+                                    for (InetAddress a : addrs) {
+                                        if (a instanceof Inet4Address && count < 4) {
+                                            v4.write(a.getAddress());
+                                            count++;
+                                        }
+                                    }
+                                    resp.write(0);
+                                    resp.write(count);
+                                    resp.write(v4.toByteArray());
+                                } catch (IOException | RuntimeException e) {
+                                    resp.write(0);
+                                    resp.write(0);
+                                }
+                            } else {
+                                resp.write(1);
+                                resp.write(0);
+                            }
+                        } else {
+                            resp.write(1);
+                            resp.write(0);
+                        }
+                    } else {
+                        resp.write(1);
+                        resp.write(0);
+                    }
+                    client.getOutputStream().write(resp.toByteArray());
+                    continue;
+                }
                 FileDescriptor[] fds = client.getAncillaryFileDescriptors();
                 int ack = 1;
                 if (fds != null && fds.length > 0 && fds[0] != null) {

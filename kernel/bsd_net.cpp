@@ -3529,14 +3529,19 @@ bool dns_publisher_alive() {
 // cellular with a stacked 464XLAT CLAT link), accept only the RFC 7335 CLAT
 // source prefix 192.0.0.0/29.
 uint32_t wan_bound_ipv4_source() {
-  if (!wifi::enabled() || wan_ifindex() != kWanInterfaceIndex) return net_ipv4_source();
+  if (!wifi::enabled()) return net_ipv4_source();
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return 0;
   sockaddr_in dest{}, src{};
   dest.sin_family = AF_INET;
   dest.sin_port = htons(80);
   dest.sin_addr.s_addr = htonl(0xc0000201);
-  maybe_bind_network(fd, reinterpret_cast<const sockaddr*>(&dest));
+  // Probe the selected en1 Android Network directly (even for stacked 464XLAT CLAT
+  // where network-v4 can be empty) before falling back to the unbound source.
+  if (!bind_socket_via_host(fd, /*wan_if=*/true)) {
+    close(fd);
+    return net_ipv4_source();
+  }
   socklen_t len = sizeof src;
   uint32_t out = 0;
   if (connect(fd, reinterpret_cast<const sockaddr*>(&dest), sizeof dest) == 0 &&
@@ -4329,6 +4334,75 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,
 // falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
+bool resolve4_via_net_bind(const char* name, size_t name_len, uint8_t* out,
+                           size_t cap, size_t* out_len) {
+  if (name_len == 0 || name_len > 255) return false;
+  int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return false;
+  timeval tv{5, 0};
+  (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  (void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  int n = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/../net-bind.sock", path::root());
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof addr.sun_path ||
+      connect(sock, reinterpret_cast<sockaddr*>(&addr),
+              static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + n + 1)) < 0) {
+    close(sock);
+    return false;
+  }
+  uint8_t req[3 + 255];
+  req[0] = 2;  // resolve IPv4 on selected en1 Network via Network.getAllByName()
+  req[1] = static_cast<uint8_t>((name_len >> 8) & 0xff);
+  req[2] = static_cast<uint8_t>(name_len & 0xff);
+  memcpy(req + 3, name, name_len);
+  size_t req_len = 3 + name_len;
+  size_t sent = 0;
+  while (sent < req_len) {
+    ssize_t r = send(sock, req + sent, req_len - sent, MSG_NOSIGNAL);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      close(sock);
+      return false;
+    }
+    sent += static_cast<size_t>(r);
+  }
+  uint8_t hdr[2];
+  size_t got = 0;
+  while (got < 2) {
+    ssize_t r = recv(sock, hdr + got, 2 - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      close(sock);
+      return false;
+    }
+    got += static_cast<size_t>(r);
+  }
+  if (hdr[0] != 0) {
+    close(sock);
+    return false;
+  }
+  size_t count = hdr[1];
+  if (count > 4) count = 4;
+  size_t need = count * 4;
+  uint8_t buf[16];
+  got = 0;
+  while (got < need) {
+    ssize_t r = recv(sock, buf + got, need - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      close(sock);
+      return false;
+    }
+    got += static_cast<size_t>(r);
+  }
+  close(sock);
+  size_t copy_bytes = std::min(need, (cap / 4) * 4);
+  if (copy_bytes > 0) memcpy(out, buf, copy_bytes);
+  *out_len = copy_bytes;
+  return true;
+}
+
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   char name[256] = {};
@@ -4362,11 +4436,13 @@ Sys resolve4(const uint64_t* a) {
 
   uint8_t stage[256] = {};
   const size_t stage_cap = std::min<size_t>(cap, sizeof stage);
-  // In dual-NIC mode (en1 active), Android's dnsproxyd still resolves over Android's
-  // default network (which may be offline CarPlay Wi-Fi). Query the selected WAN's
-  // published resolvers directly with socket binding to en1 instead.
+  // In dual-NIC mode (en1 active), resolve through the selected Android Network via
+  // net-bind.sock (Network.getAllByName) so Private DNS / DoT / VPN DNS are preserved.
+  // Only if that bridge is unreachable, fall back to resolve4_linux_dns bound to en1.
   if (wifi::enabled() && wan_ifindex() == kWanInterfaceIndex) {
-    resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+    if (!resolve4_via_net_bind(name, a[5], stage, stage_cap, &out_len)) {
+      resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+    }
     if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
     if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
     return Sys::ok();

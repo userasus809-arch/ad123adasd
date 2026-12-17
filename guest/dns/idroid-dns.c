@@ -242,6 +242,14 @@ static int serve_queries(void) {
 
 // ============================================================================
 // Event-driven SCDynamicStore WAN Service Publisher (en1 dual-NIC / en0 CLI)
+//
+// The iOS SDK marks configd's store unavailable (it is the system's own interface
+// there) and has no <net/route.h>, so the store's functions, its key and property
+// names, and the routing messages' layout are declared here: the names as
+// SystemConfiguration exports them and its schema spells them, the layout as
+// Darwin's routing sysctl writes it (struct rt_msghdr in XNU's bsd/net/route.h),
+// and the direct syscall numbers (202 = sysctl, 501 = necp_open,
+// 502 = necp_client_action) from XNU's bsd/kern/syscalls.master.
 // ============================================================================
 typedef void* (*fn_cfstr_create_t)(void*, const char*, uint32_t);
 typedef void* (*fn_cfarr_create_t)(void*, const void**, long, const void*);
