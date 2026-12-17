@@ -494,7 +494,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 
 }  // namespace
 
-uint32_t net_ipv4_source() { return ipv4_source(htonl(0xc0000201)); }
+__attribute__((weak)) uint32_t net_ipv4_source() { return ipv4_source(htonl(0xc0000201)); }
 
 uint32_t net_wan_ifindex() {
   if (!wifi::enabled()) return 4;

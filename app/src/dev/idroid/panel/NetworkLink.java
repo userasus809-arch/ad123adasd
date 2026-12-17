@@ -330,7 +330,14 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private boolean isVpnUnderlyingUnvalidatedWifiLocked(NetworkCapabilities caps) {
         if (wifiNetwork == null || wifiValidated) return false;
         if (Build.VERSION.SDK_INT >= 33 && caps != null) {
-            List<Network> underlying = caps.getUnderlyingNetworks();
+            @SuppressWarnings("unchecked")
+            List<Network> underlying = null;
+            try {
+                java.lang.reflect.Method m = caps.getClass().getMethod("getUnderlyingNetworks");
+                Object res = m.invoke(caps);
+                if (res instanceof List) underlying = (List<Network>) res;
+            } catch (Throwable ignored) {
+            }
             if (underlying != null && !underlying.isEmpty()) {
                 boolean hasNonWifi = false;
                 boolean hasWifi = false;
@@ -812,7 +819,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    private static boolean privateDnsActive(LinkProperties lp) {
+    static boolean privateDnsActive(LinkProperties lp) {
         if (lp == null || Build.VERSION.SDK_INT < 28) return false;
         String server = lp.getPrivateDnsServerName();
         return (server != null && !server.isEmpty()) || lp.isPrivateDnsActive();

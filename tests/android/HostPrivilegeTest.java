@@ -16,5 +16,16 @@ public final class HostPrivilegeTest {
 
         check(!HostPrivilege.verifyRootHandshakeToken(""), "empty handshake token rejected");
         check(!HostPrivilege.verifyRootHandshakeToken("forged-token"), "forged handshake token rejected");
+
+        check(HostPrivilege.isHex64("0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef"),
+                "valid 64-hex PMK");
+        check(!HostPrivilege.isHex64("passphrase"), "short passphrase not hex64");
+        check(!HostPrivilege.isHex64("g123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef"),
+                "non-hex char rejected");
+
+        check(HostPrivilege.isValidMac("AA:BB:CC:DD:EE:FF"), "valid MAC");
+        check(!HostPrivilege.isValidMac("00:00:00:00:00:00"), "zero MAC rejected");
+        check(!HostPrivilege.isValidMac("02:00:00:00:00:00"), "redacted MAC rejected");
+        check(!HostPrivilege.isValidMac("invalid"), "malformed MAC rejected");
     }
 }

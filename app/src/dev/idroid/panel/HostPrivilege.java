@@ -3,22 +3,32 @@
 package dev.idroid.panel;
 
 import android.annotation.SuppressLint;
+import android.content.AttributionSource;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.IPackageManager;
 import android.content.pm.PackageManager;
+import android.net.wifi.IActionListener;
+import android.net.wifi.INetworkRequestMatchCallback;
+import android.net.wifi.INetworkRequestUserSelectionCallback;
 import android.net.wifi.IWifiManager;
 import android.net.wifi.ScanResult;
+import android.net.wifi.WifiConfiguration;
 import android.net.wifi.WifiInfo;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
+import android.os.Parcelable;
 import android.os.Process;
 import android.os.RemoteException;
+import android.os.ResultReceiver;
 import android.util.Log;
 
+import java.io.Closeable;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -27,7 +37,10 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
@@ -744,6 +757,439 @@ final class HostPrivilege {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    interface ConnectCallback {
+        void onAccepted();
+        void onFailure(int reason);
+    }
+
+    private static final String EXTRA_ATTRIBUTION_SOURCE = "attribution_source";
+    private static final int SHELL_COMMAND_TRANSACTION_CODE =
+            ('_' << 24) | ('C' << 16) | ('M' << 8) | 'D';
+    private static final AtomicInteger legacyMatchCallbackIdSeq = new AtomicInteger(0x494400);
+
+    static boolean isHex64(String s) {
+        if (s == null || s.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    static boolean isValidMac(String s) {
+        if (s == null || s.length() != 17) return false;
+        if ("00:00:00:00:00:00".equals(s) || "02:00:00:00:00:00".equals(s)) return false;
+        for (int i = 0; i < 17; i++) {
+            char c = s.charAt(i);
+            if (i % 3 == 2) {
+                if (c != ':') return false;
+            } else {
+                boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex) return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean isRootTier() {
+        Tier t = activeTier();
+        return t == Tier.DIRECT_ROOT || t == Tier.SHIZUKU_ROOT || effectiveUid() == 0;
+    }
+
+    static boolean setWifiEnabled(boolean enable) {
+        IBinder wb = wrapShizukuService(Context.WIFI_SERVICE);
+        if (wb == null) return false;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return false;
+            IBinder pb = wrapShizukuService("package");
+            Method m = findMethod(svc.getClass(), "setWifiEnabled", String.class, boolean.class);
+            if (m == null) return false;
+            for (String pkg : candidateCallingPackages(effectiveUid(), pb)) {
+                try {
+                    Object r = m.invoke(svc, pkg, enable);
+                    if (Boolean.TRUE.equals(r)) return true;
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static void disableWifiAutojoin(int netId) {
+        if (netId < 0 || Build.VERSION.SDK_INT < 30) return;
+        IBinder wb = wrapShizukuService(Context.WIFI_SERVICE);
+        if (wb == null) return;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return;
+            try {
+                svc.allowAutojoin(netId, false);
+            } catch (Throwable t) {
+                Method m = findMethod(svc.getClass(), "allowAutojoin", int.class, boolean.class);
+                if (m != null) m.invoke(svc, netId, false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Pre-approves {@code requestorPackageName} in {@code WifiNetworkFactory.setUserApprovedApp(pkg, true)}
+     * when running as Root ({@code uid=0}), bypassing the system confirmation dialog for local-only
+     * {@code WifiNetworkSpecifier} requests. Falls back to {@code su -c cmd wifi ...} when binder
+     * shell transaction is unavailable.
+     */
+    static boolean preApproveWifiNetworkSpecifier(String requestorPackageName) {
+        if (requestorPackageName == null || requestorPackageName.isEmpty()) return false;
+        if (!isRootTier()) return false;
+        IBinder wb = wrapShizukuService(Context.WIFI_SERVICE);
+        if (wb != null && effectiveUid() == 0) {
+            try {
+                Object shellCallback = Class.forName("android.os.ShellCallback")
+                        .getDeclaredConstructor()
+                        .newInstance();
+                final AtomicInteger exitCode = new AtomicInteger(-1);
+                ResultReceiver resultReceiver = new ResultReceiver(null) {
+                    @Override
+                    protected void onReceiveResult(int resultCode, Bundle resultData) {
+                        exitCode.set(resultCode);
+                    }
+                };
+                ParcelFileDescriptor[] inPipe = ParcelFileDescriptor.createPipe();
+                ParcelFileDescriptor[] outPipe = ParcelFileDescriptor.createPipe();
+                try { inPipe[1].close(); } catch (Throwable ignored) {}
+                Parcel data = Parcel.obtain();
+                Parcel reply = Parcel.obtain();
+                try {
+                    data.writeFileDescriptor(inPipe[0].getFileDescriptor());
+                    data.writeFileDescriptor(outPipe[1].getFileDescriptor());
+                    data.writeFileDescriptor(outPipe[1].getFileDescriptor());
+                    data.writeStringArray(new String[]{
+                            "network-requests-set-user-approved", requestorPackageName, "yes"
+                    });
+                    ((Parcelable) shellCallback).writeToParcel(data, 0);
+                    resultReceiver.writeToParcel(data, 0);
+                    boolean ok = wb.transact(SHELL_COMMAND_TRANSACTION_CODE, data, reply, 0);
+                    try { outPipe[1].close(); } catch (Throwable ignored) {}
+                    if (ok) reply.readException();
+                    if (ok && exitCode.get() == 0) return true;
+                } finally {
+                    try { inPipe[0].close(); } catch (Throwable ignored) {}
+                    try { outPipe[1].close(); } catch (Throwable ignored) {}
+                    try { outPipe[0].close(); } catch (Throwable ignored) {}
+                    reply.recycle();
+                    data.recycle();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        // Fallback: su -c cmd wifi network-requests-set-user-approved <pkg> yes
+        if (activeTier() == Tier.DIRECT_ROOT) {
+            java.lang.Process proc = null;
+            try {
+                proc = new ProcessBuilder("su", "-c",
+                        "cmd wifi network-requests-set-user-approved " + requestorPackageName + " yes")
+                        .start();
+                boolean finished = proc.waitFor(2, TimeUnit.SECONDS);
+                return finished && proc.exitValue() == 0;
+            } catch (Throwable ignored) {
+            } finally {
+                if (proc != null) proc.destroy();
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Registers an in-process {@link INetworkRequestMatchCallback} via {@link IWifiManager}
+     * (Shizuku ADB {@code uid=2000} / Root {@code uid=0}) to auto-select the matching SoftAP
+     * on {@code ROLE_CLIENT_LOCAL_ONLY} {@code WifiNetworkSpecifier} requests.
+     */
+    static Closeable registerWifiSpecifierAutoApprove(
+            final String ssid,
+            final String psk,
+            final boolean pureSae,
+            final boolean hidden,
+            final Runnable onSelected) {
+        if (ssid == null || ssid.isEmpty() || Build.VERSION.SDK_INT < 29) return null;
+        IBinder wb = wrapShizukuService(Context.WIFI_SERVICE);
+        if (wb == null) return null;
+        final IWifiManager svc;
+        try {
+            svc = IWifiManager.Stub.asInterface(wb);
+        } catch (Throwable ignored) {
+            return null;
+        }
+        if (svc == null) return null;
+
+        final AtomicReference<INetworkRequestUserSelectionCallback> selectionRef = new AtomicReference<>();
+        final AtomicReference<String> bestBssidRef = new AtomicReference<>();
+        final AtomicBoolean matched = new AtomicBoolean(false);
+        final AtomicBoolean selectedOnce = new AtomicBoolean(false);
+        final AtomicBoolean closed = new AtomicBoolean(false);
+
+        final Runnable trySelect = () -> {
+            if (closed.get()) return;
+            INetworkRequestUserSelectionCallback sel = selectionRef.get();
+            if (sel == null || !matched.get()) return;
+            if (selectedOnce.compareAndSet(false, true)) {
+                WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, false, pureSae, hidden, false);
+                String bestBssid = bestBssidRef.get();
+                if (isValidMac(bestBssid)) cfg.BSSID = bestBssid;
+                boolean dispatched = false;
+                try {
+                    sel.select(cfg);
+                    dispatched = true;
+                } catch (Throwable ignored) {
+                }
+                if (dispatched && onSelected != null) onSelected.run();
+            }
+        };
+
+        final INetworkRequestMatchCallback callback = new INetworkRequestMatchCallback.Stub() {
+            @Override
+            public void onUserSelectionCallbackRegistration(INetworkRequestUserSelectionCallback userSelectionCallback) {
+                if (userSelectionCallback != null) {
+                    selectionRef.set(userSelectionCallback);
+                    trySelect.run();
+                }
+            }
+
+            @Override
+            public void onAbort() {
+                // No-op: WifiNetworkFactory may invoke onAbort synchronously before posting the request.
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public void onMatch(List<ScanResult> scanResults) {
+                if (scanResults == null || scanResults.isEmpty()) return;
+                ScanResult best = null;
+                for (ScanResult sr : scanResults) {
+                    if (sr == null) continue;
+                    String srSsid = sr.SSID != null ? sr.SSID.replace("\"", "") : "";
+                    boolean exact = ssid.equals(srSsid);
+                    if (best == null) {
+                        best = sr;
+                    } else {
+                        String bestSsid = best.SSID != null ? best.SSID.replace("\"", "") : "";
+                        boolean bestExact = ssid.equals(bestSsid);
+                        if ((exact && !bestExact) || (exact == bestExact && sr.level > best.level)) {
+                            best = sr;
+                        }
+                    }
+                }
+                if (best != null && best.BSSID != null && isValidMac(best.BSSID.trim())) {
+                    bestBssidRef.set(best.BSSID.trim());
+                }
+                matched.set(true);
+                trySelect.run();
+            }
+
+            @Override
+            public void onUserSelectionConnectSuccess(WifiConfiguration wifiConfig) {
+                selectedOnce.set(true);
+                if (onSelected != null) onSelected.run();
+            }
+
+            @Override
+            public void onUserSelectionConnectFailure(WifiConfiguration wifiConfig) {
+            }
+        };
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                svc.registerNetworkRequestMatchCallback(callback);
+                return () -> {
+                    if (closed.compareAndSet(false, true)) {
+                        try { svc.unregisterNetworkRequestMatchCallback(callback); } catch (Throwable ignored) {}
+                    }
+                };
+            } catch (Throwable t) {
+                Method rm = findMethod(svc.getClass(), "registerNetworkRequestMatchCallback",
+                        INetworkRequestMatchCallback.class);
+                if (rm != null) {
+                    try {
+                        rm.invoke(svc, callback);
+                        return () -> {
+                            if (closed.compareAndSet(false, true)) {
+                                try {
+                                    Method um = findMethod(svc.getClass(), "unregisterNetworkRequestMatchCallback",
+                                            INetworkRequestMatchCallback.class);
+                                    if (um != null) um.invoke(svc, callback);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        };
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        final Binder token = new Binder();
+        final int callbackId = legacyMatchCallbackIdSeq.incrementAndGet();
+        try {
+            svc.registerNetworkRequestMatchCallback(token, callback, callbackId);
+            return () -> {
+                if (closed.compareAndSet(false, true)) {
+                    try { svc.unregisterNetworkRequestMatchCallback(callbackId); } catch (Throwable ignored) {}
+                }
+            };
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static WifiConfiguration buildWifiConfiguration(String ssid, String psk, boolean rawHexPmk,
+                                                            boolean pureSae, boolean hidden, boolean allowAutojoin) {
+        WifiConfiguration cfg = new WifiConfiguration();
+        cfg.SSID = "\"" + ssid + "\"";
+        cfg.hiddenSSID = hidden;
+        try {
+            cfg.getClass().getField("allowAutojoin").setBoolean(cfg, allowAutojoin);
+        } catch (Throwable ignored) {
+        }
+        boolean hexPmk = rawHexPmk || isHex64(psk);
+        if (psk == null || psk.isEmpty()) {
+            boolean applied = false;
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    cfg.setSecurityParams(WifiConfiguration.SECURITY_TYPE_OPEN);
+                    applied = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!applied) cfg.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);
+        } else if (pureSae && !hexPmk) {
+            cfg.preSharedKey = "\"" + psk + "\"";
+            boolean applied = false;
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    cfg.setSecurityParams(WifiConfiguration.SECURITY_TYPE_SAE);
+                    applied = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!applied) {
+                cfg.allowedKeyManagement.set(8 /* KeyMgmt.SAE */);
+                try { cfg.getClass().getField("requirePMF").setBoolean(cfg, true); } catch (Throwable ignored) {}
+            }
+        } else {
+            // Unquoted 64-hex PMK routes directly to setPsk(byte[32]) instead of setPskPassphrase.
+            cfg.preSharedKey = hexPmk ? psk : ("\"" + psk + "\"");
+            boolean applied = false;
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    cfg.setSecurityParams(WifiConfiguration.SECURITY_TYPE_PSK);
+                    applied = true;
+                    // On Android 13+, prevent SAE auto-upgrade so raw 64-hex PMKs stay WPA2-PSK.
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        Method addSp = findMethod(WifiConfiguration.class, "addSecurityParams", int.class);
+                        Method setEn = findMethod(WifiConfiguration.class, "setSecurityParamsEnabled", int.class, boolean.class);
+                        if (addSp != null && setEn != null) {
+                            addSp.invoke(cfg, WifiConfiguration.SECURITY_TYPE_SAE);
+                            setEn.invoke(cfg, WifiConfiguration.SECURITY_TYPE_SAE, false);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!applied) cfg.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK);
+        }
+        return cfg;
+    }
+
+    static boolean connectWifiPrimaryAsync(String ssid, String psk, boolean pureSae, boolean hidden,
+                                           boolean allowAutojoin, ConnectCallback callback) {
+        return connectWifiPrimaryAsync(ssid, psk, false, pureSae, hidden, allowAutojoin, callback);
+    }
+
+    static boolean connectWifiPrimaryAsync(String ssid, String psk, boolean rawHexPmk, boolean pureSae,
+                                           boolean hidden, boolean allowAutojoin, ConnectCallback callback) {
+        IBinder wb = wrapShizukuService(Context.WIFI_SERVICE);
+        if (wb == null || ssid == null || ssid.isEmpty()) return false;
+        try {
+            IWifiManager svc = IWifiManager.Stub.asInterface(wb);
+            if (svc == null) return false;
+            int callerUid = effectiveUid();
+            IBinder pb = wrapShizukuService("package");
+            List<String> pkgs = candidateCallingPackages(callerUid, pb);
+            WifiConfiguration cfg = buildWifiConfiguration(ssid, psk, rawHexPmk, pureSae, hidden, allowAutojoin);
+            return dispatchConnectWithPkgFallback(svc, cfg, callerUid, pkgs, 0, callback);
+        } catch (Throwable t) {
+            Log.w(TAG, "connectWifiPrimaryAsync failed for " + ssid, t);
+        }
+        return false;
+    }
+
+    private static boolean dispatchConnectWithPkgFallback(IWifiManager svc, WifiConfiguration cfg,
+                                                          int callerUid, List<String> pkgs,
+                                                          int startIndex, ConnectCallback callback) {
+        for (int i = startIndex; i < pkgs.size(); i++) {
+            final String pkg = pkgs.get(i);
+            final int nextIndex = i + 1;
+            IActionListener listener = new IActionListener.Stub() {
+                @Override
+                public void onSuccess() {
+                    if (callback != null) callback.onAccepted();
+                }
+
+                @Override
+                public void onFailure(int reason) {
+                    if (nextIndex < pkgs.size()
+                            && dispatchConnectWithPkgFallback(svc, cfg, callerUid, pkgs, nextIndex, callback)) {
+                        return;
+                    }
+                    if (callback != null) callback.onFailure(reason);
+                }
+            };
+            Bundle extras = new Bundle();
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    AttributionSource attr = new AttributionSource.Builder(callerUid)
+                            .setPackageName(pkg)
+                            .build();
+                    extras.putParcelable(EXTRA_ATTRIBUTION_SOURCE, attr);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (dispatchWifiConnect(svc, cfg, listener, pkg, extras)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean dispatchWifiConnect(IWifiManager svc, WifiConfiguration cfg,
+                                               IActionListener listener, String pkg, Bundle extras) {
+        for (Method m : svc.getClass().getMethods()) {
+            if (!"connect".equals(m.getName())) continue;
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length == 0 || pt[0] != WifiConfiguration.class) continue;
+            Object[] args = new Object[pt.length];
+            Binder token = new Binder();
+            for (int i = 0; i < pt.length; i++) {
+                if (pt[i] == WifiConfiguration.class) args[i] = cfg;
+                else if (pt[i] == int.class) args[i] = (i == 1) ? -1 : 0;
+                else if (pt[i] == IActionListener.class) args[i] = listener;
+                else if (pt[i] == String.class) args[i] = pkg;
+                else if (pt[i] == Bundle.class) args[i] = extras;
+                else if (pt[i] == IBinder.class) args[i] = token;
+                else args[i] = null;
+            }
+            try {
+                m.invoke(svc, args);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
 }
