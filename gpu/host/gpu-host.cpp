@@ -3591,8 +3591,11 @@ class Host {
       }
     }
     uint64_t seqno = 0;
+    present_posting_.store(true, std::memory_order_seq_cst);
     post(cached ? bytes_of(message) : bytes_of(message.show), 0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
+    publish_pending_present_range();
+    present_posting_.store(false, std::memory_order_seq_cst);
     shown_surface_ = surface;
     shown_seqno_ = seqno;
     return seqno;
@@ -3600,6 +3603,12 @@ class Host {
 
   // The control ring's answer `seqno`, where it is a present's (the service thread).
   bool present_answered(uint64_t seqno, uint32_t status) {
+    // Only this service thread removes presents; concurrent posters can only
+    // extend the range. A reply observes its post before reaching this check.
+    if (!present_posting_.load(std::memory_order_seq_cst) &&
+        (seqno < pending_present_first_.load(std::memory_order_seq_cst) ||
+         seqno > pending_present_last_.load(std::memory_order_seq_cst)))
+      return false;
     std::lock_guard<std::mutex> hold(present_lock_);
     auto it = presents_.find(seqno);
     if (it == presents_.end()) return false;
@@ -3618,7 +3627,18 @@ class Host {
             presents_refused_);
     }
     presents_.erase(it);
+    publish_pending_present_range();
     return true;
+  }
+
+  void publish_pending_present_range() {  // present_lock_ held
+    if (presents_.empty()) {
+      pending_present_first_.store(UINT64_MAX, std::memory_order_seq_cst);
+      pending_present_last_.store(0, std::memory_order_seq_cst);
+      return;
+    }
+    pending_present_first_.store(presents_.begin()->first, std::memory_order_seq_cst);
+    pending_present_last_.store(presents_.rbegin()->first, std::memory_order_seq_cst);
   }
 
   // Whether a LIBRARY_FROM_REGION message is its library's last chunk, the one the device
@@ -3752,6 +3772,8 @@ class Host {
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
+  std::atomic<bool> present_posting_{false};
+  std::atomic<uint64_t> pending_present_first_{UINT64_MAX}, pending_present_last_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
