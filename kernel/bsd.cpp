@@ -3,6 +3,7 @@
 // BSD system calls.
 #include <dirent.h>
 #include <fcntl.h>
+#include <optional>
 #include <linux/futex.h>
 #include <linux/magic.h>
 #include <netinet/in.h>
@@ -43,6 +44,7 @@
 #include "bsd_fd.h"
 #include "commpage.h"
 #include "cpu_topo.h"
+#include "diskimage.h"
 #include "fileport.h"
 #include "lock.h"
 #include "hostlink.h"
@@ -353,6 +355,31 @@ int change_fd(int fd, F change) {
   return change();
 }
 
+// pin_volume_path's folder for a destructive open under /Volumes, kept as a pending open
+// (g_pending_opens) while the open may wait: a fork meanwhile closes it in the child
+// (open_after_fork), a guest dup2 or close onto its number is refused (change_fd), and it is
+// taken out and closed under the open guard, never a descriptor that replaced it.
+struct VolumePin {
+  int fd = -1;  // -1: not under /Volumes (open the path itself); -2: refused, err
+  int err = 0;
+  char name[path::kMax];
+  explicit VolumePin(const char* host_path) {
+    Hold hold(g_open_lock);
+    fd = trap::pin_volume_path(host_path, name, sizeof name, &err);
+    if (fd >= 0) g_pending_opens.push_back(fd);
+  }
+  ~VolumePin() {
+    if (fd < 0) return;
+    int saved = errno;
+    Hold hold(g_open_lock);
+    std::erase(g_pending_opens, fd);
+    close(fd);
+    errno = saved;
+  }
+  VolumePin(const VolumePin&) = delete;
+  VolumePin& operator=(const VolumePin&) = delete;
+};
+
 // A successful exclusive creation is the only proof that this caller
 // created the inode. Never leave O_CREAT on the existing-file retry.
 int open_known(const char* path, int flags, mode_t mode, bool& created) {
@@ -537,6 +564,7 @@ struct OpenRequest {
   pid_t parent;
   uid_t uid;
   gid_t gid;
+  int keep;  // a descriptor path names through (pin_volume_path's folder), or -1
 };
 
 int acquire_open(void* arg) {
@@ -560,7 +588,7 @@ int acquire_open(void* arg) {
       pos += e->d_reclen;
       if (e->d_name[0] == '.') continue;
       int fd = atoi(e->d_name);
-      if (fd != dir && fd != r.sender) close(fd);
+      if (fd != dir && fd != r.sender && fd != r.keep) close(fd);
     }
   }
   close(dir);
@@ -647,7 +675,7 @@ int truncate_locked(int fd, int flags) {
   return truncate(path, 0);
 }
 
-int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op, bool& created) {
+int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op, bool& created, int keep) {
   int receiver, child;
   {
     Hold hold(g_open_lock);
@@ -661,7 +689,7 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
       errno = error;
       return -1;
     }
-    OpenRequest request{name, flags, op, pair[1], mode, getpid(), proc::cred().euid, proc::cred().egid};
+    OpenRequest request{name, flags, op, pair[1], mode, getpid(), proc::cred().euid, proc::cred().egid, keep};
     constexpr size_t size = 64 * 1024;
     void* stack = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     child = stack == MAP_FAILED ? -1 :
@@ -735,10 +763,19 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
   if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
-  if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-      d::is_macos_sealed_host_path(host_path)) {
-    return Sys::fail(d::EROFS_);
+  const bool destructive = (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND));
+  // Under /Volumes, checked with its folder pinned against an attach placing a volume there
+  // (pin_volume_path, VolumePin), and opened through that folder (open_name) with nothing held.
+  std::optional<VolumePin> pin;
+  const char* open_name = host_path;
+  if (destructive) {
+    pin.emplace(host_path);
+    if (pin->fd == -2) return Sys::fail(d::err(pin->err));
+    if (pin->fd >= 0) open_name = pin->name;
   }
+  const int pinned = pin ? pin->fd : -1;
+  if (pinned < 0 && destructive && d::is_read_only_host_path(host_path)) return Sys::fail(d::EROFS_);
+  diskimage::opening(host_path, lflags);  // DiskImageMounter's image: attached (no return)
   if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
     logf("ikernel: pid %d (%s) opens the kernel log with O_TRUNC (%s): not truncated", proc::self_pid(),
          g_exe_path, host_path);
@@ -853,8 +890,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   LockedOpen reservation(lock != 0);
   if (lock && !reservation.active) return Sys::fail(d::EBUSY_);
   mode_t create_mode = narrow ? (want | 0600) : want;
-  int fd = lock ? locked_open(th, host_path, lflags, create_mode, lock, creating)
-                : checked_write_open(host_path, lflags, create_mode, creating);
+  int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
+                : checked_write_open(open_name, lflags, create_mode, creating);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
@@ -1245,7 +1282,7 @@ Sys do_fcntl(const uint64_t* a) {
       if (flags < 0) return Sys::fail(d::err(errno));
       if (!copy_in(&range, arg, sizeof range)) return Sys::fail(d::EFAULT_);
       if ((flags & O_ACCMODE) == O_RDONLY || range.flags || is_log_file(fd)) return Sys::fail(d::EPERM_);
-      if (d::is_macos_sealed_fd(fd)) return Sys::fail(d::EROFS_);
+      if (d::is_read_only_fd(fd)) return Sys::fail(d::EROFS_);
       struct stat st;
       if (fstat(fd, &st)) return Sys::fail(d::err(errno));
       // Use the guest volume's block size (fill_statfs), independent of
@@ -1882,7 +1919,22 @@ void open_after_fork(bool child) {
 }
 
 int spawn_open(const char* name, int flags, unsigned mode) {
+  // As do_open: nothing written, made or truncated on a read-only volume (an attached disk
+  // image, whose files an eject or the next boot deletes; the sealed System volume), and under
+  // /Volumes opened through its pinned folder with nothing held (pin_volume_path).
   bool created = false;
+  if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND))) {
+    VolumePin pin(name);
+    if (pin.fd == -2) {
+      errno = pin.err;
+      return -1;
+    }
+    if (pin.fd >= 0) return checked_write_open(pin.name, flags, mode, created);
+    if (d::is_read_only_host_path(name)) {
+      errno = EROFS;
+      return -1;
+    }
+  }
   return checked_write_open(name, flags, mode, created);
 }
 
@@ -2480,7 +2532,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!strcmp(hp, torch::kDevice)) {
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
-      if ((amode & W_OK) && d::is_macos_sealed_host_path(hp)) return Sys::fail(d::EROFS_);
+      if ((amode & W_OK) && d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
       int r = access_guest(hp, amode, use_eff);
       return r ? Sys::fail(r) : Sys::ok();
@@ -2508,7 +2560,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
-          if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
+          if ((mode & W_OK) && d::is_read_only_host_path(hp)) res = d::EROFS_;
           else res = access_guest(hp, mode, true);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
@@ -3251,7 +3303,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
         };
         if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
-            d::is_macos_sealed_host_path(host)) {
+            d::is_read_only_host_path(host)) {
           *err_out = d::EROFS_;
           *stale_out = path_stale();
           return -1;
