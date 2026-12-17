@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: InTecReal <189434231+InTecReal@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:30:00 +0100
+Subject: [PATCH] bundle: accept setAlphaTestReferenceValue selector
+
+OpenGL ES-on-Metal apps (such as Geometry Dash) call the private
+-[MTLRenderCommandEncoderSPI setAlphaTestReferenceValue:] selector.
+RgfxEncoder::renderSetAlphaTestReferenceValue and the metal2vulkan
+runtime already implement it on the wire, so expose the selector on
+RgfxRenderCommandEncoder and cover it in protocol_members.txt and
+shell_tests.mm.
+
+Upstream-Status: Pending
+Signed-off-by: InTecReal <189434231+InTecReal@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm  |  5 +++++
+ guest/bundle/tests/protocol_members.txt |  2 +-
+ guest/bundle/tests/shell_tests.mm       | 13 +++++++++++++
+ 3 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 0c4d7b17662cea34ef756c080a9acb4edf1decfd..753d7ba3b35f7de209aad4e1aa3c724719d3aac3 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4537,6 +4537,11 @@ RGFX_LOG_UNRECOGNIZED
+ 		RGFX_UNSUPPORTED("disabling the viewport transform");
+ }
+ 
++- (void)setAlphaTestReferenceValue:(float)referenceValue
++{
++	_enc->renderSetAlphaTestReferenceValue(referenceValue);
++}
++
+ - (void)setViewport:(MTLViewport)viewport
+ {
+ 	_enc->renderSetViewport(viewport.originX, viewport.originY, viewport.width, viewport.height,
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 69123c8e77281035c07d91cce0a932535be59e27..845618c6c5168a31653293e19e2265206848b4ad 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1777,7 +1777,7 @@ endEncodingAndRetrieveProgramAddressTable implemented
+ insertSplit metal raises an unrecognized selector, as Metal's base encoder does: it sends itself doesNotRecognizeSelector: (unmeasured, %enc-base)
+ isMemorylessRender metal NO, as Metal's IOAccel render encoder, MTLIOAccelRenderCommandEncoder, answers (unmeasured: macOS 27.0.1's Metal on the M3 Max)
+ resetTileCondition absent %spi-neither
+-setAlphaTestReferenceValue: absent %spi-neither
++setAlphaTestReferenceValue: implemented
+ setClipPlane:p2:p3:p4:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:atIndex: absent %spi-neither
+ setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex: absent %spi-neither
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index ff863adbfdf84218ae271d15e187117780330aec..44a33dfcbfe1f7102c810a2880d92221af148edb 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -12242,6 +12242,10 @@ void test_command_graph()
+ 	setTransform(renc, transform, NO);
+ 	CHECK(RgfxUnsupportedWasLogged([renc class], transform));
+ 	setTransform(renc, transform, YES);
++	SEL alphaRef = NSSelectorFromString(@"setAlphaTestReferenceValue:");
++	CHECK([renc respondsToSelector:alphaRef]);
++	auto setAlphaRef = (void (*)(id, SEL, float))objc_msgSend;
++	setAlphaRef(renc, alphaRef, 0.5f);
+ 	[renc setViewport:(MTLViewport){ 0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0 }];
+ 	{
+ 		id<MTLBuffer> bufs[2] = { handle(10), handle(11) };
+@@ -12312,6 +12316,7 @@ void test_command_graph()
+ 		RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
+ 		RGFX_OP_RENDER_SET_VERTEX_BUFFER,
+ 		RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED,
++		RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE,
+ 		RGFX_OP_RENDER_SET_VIEWPORT,
+ 		RGFX_OP_RENDER_SET_VERTEX_BUFFERS,
+ 		RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
+@@ -12360,6 +12365,14 @@ void test_command_graph()
+ 			std::memcpy(&op, body, sizeof(op));
+ 			CHECK(op.enabled == 1);
+ 		}
++		if (tag == RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE) {
++			RgfxOpSetAlphaTestReferenceValue op = {};
++			CHECK(body_len >= sizeof(op));
++			std::memcpy(&op, body, sizeof(op));
++			float ref = 0.0f;
++			std::memcpy(&ref, &op.reference_value_bits, sizeof(ref));
++			CHECK(ref == 0.5f);
++		}
+ 
+ 		if (opGroup(tag) == RGFX_OP_GROUP_FRAMING) {
+ 			if (tag == RGFX_OP_ENCODER_BEGIN_RENDER) {
