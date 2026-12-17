@@ -1683,8 +1683,9 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 
 // TestRefreshMacLaunchdPrunesOnce verifies that `fwprep job` re-prunes an older macOS root
 // from its .orig backup under Android's umask 0077, strips newly disabled daemons/agents
-// (including daemon-side PowerUIAgent, airportd, replayd, and axassetsd), removes legacy
-// desktop backdrop helper files and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
+// (including daemon-side PowerUIAgent, replayd, and axassetsd), restores airportd on demand,
+// removes legacy desktop backdrop helper files and jobs, stamps .launchd.pruned, and skips
+// subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	root := t.TempDir()
 	for _, rel := range []string{
@@ -1730,7 +1731,9 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 				"MachServices": map[string]any{"com.apple.PowerManagement.control": true},
 			},
 			"/System/Library/LaunchDaemons/com.apple.airportd.plist": map[string]any{
-				"Label": "com.apple.airportd", "MachServices": map[string]any{"com.apple.airportd": true},
+				"Label": "com.apple.airportd", "KeepAlive": true,
+				"LaunchEvents": map[string]any{"com.apple.iokit.matching": map[string]any{}},
+				"MachServices": map[string]any{"com.apple.airportd": true, "com.apple.corewlan-xpc": true},
 			},
 			"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist": map[string]any{
 				"Label": "com.apple.PowerUIAgent", "MachServices": map[string]any{"com.apple.PowerUIAgent": true},
@@ -1750,7 +1753,16 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		},
 	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	const airportPath = "/System/Library/LaunchDaemons/com.apple.airportd.plist"
+	if err := writePlist(cachePath+".orig", origCache); err != nil {
+		t.Fatal(err)
+	}
+	// The previous boot pruned airportd from the live cache and directory.
+	delete(origCache["LaunchDaemons"].(map[string]any), airportPath)
 	if err := writePlist(cachePath, origCache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"), []byte("mac-7\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for name, job := range map[string]map[string]any{
@@ -1845,8 +1857,19 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	lds := doc["LaunchDaemons"].(map[string]any)
+	airport, _ := lds[airportPath].(map[string]any)
+	services, _ := airport["MachServices"].(map[string]any)
+	if services["com.apple.corewlan-xpc"] != true || services["com.apple.airportd"] != true ||
+		airport["KeepAlive"] != nil || airport["RunAtLoad"] != nil || airport["LaunchEvents"] != nil {
+		t.Errorf("expected on-demand CoreWLAN service, got %v", airport)
+	}
+	var fileJob map[string]any
+	if b, err := os.ReadFile(filepath.Join(root, airportPath)); err != nil {
+		t.Fatal(err)
+	} else if _, err := plist.Unmarshal(b, &fileJob); err != nil || !reflect.DeepEqual(airport, fileJob) {
+		t.Errorf("airportd job differs from launchd cache: %v, %v", fileJob, err)
+	}
 	for _, removed := range []string{
-		"/System/Library/LaunchDaemons/com.apple.airportd.plist",
 		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
 		"/System/Library/LaunchAgents/com.apple.replayd.plist",
 		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
