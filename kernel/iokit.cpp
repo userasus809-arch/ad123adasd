@@ -1681,6 +1681,26 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
     result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
+    if (result == Result::Unconfirmed) {
+      // The source may be writable again, even if it has the same id as the
+      // previous front. Retire both holds without publishing or scanning it.
+      // Keep the release pending until the next swap, as for a held surface.
+      uint32_t old;
+      {
+        std::lock_guard<std::mutex> hold(g_front.lock);
+        old = g_front.id;
+        g_front.id = 0;
+        g_front.picture = {};
+      }
+      // A panel reader can arrive during either synchronous recovery call.
+      // Retire the front first, but pin both surfaces until recovery returns,
+      // including failure: uncertainty never grants the panel a new read.
+      gpu::event_wait(w.name, w.value, kSwapWaitMs);
+      gpu::present_surface(0);
+      if (old) iosurface::unhold(old);
+      if (changed) iosurface::unhold(surface_id);
+      return false;
+    }
     if (result == Result::WaitFailed) wait_failed(swap_id, w);
     if (result == Result::Released) {
       swap->signals.clear();

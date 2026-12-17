@@ -641,6 +641,7 @@ class Host {
             frame.emplace(say, record_now_ns, "swap", static_cast<uint32_t>(rq.in[0]), rq.in[1],
                           rq.in[3], rq.in[4], rq.in[6], rq.in[7]);
           rp.scalars_out = 1;
+          const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
           const auto result = gpulink::run_swap(
               [&] {
                 const bool ok = display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) == kIOReturnSuccess;
@@ -649,7 +650,7 @@ class Host {
               },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
-                const bool ok = present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2],
+                const bool ok = present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch,
                                         frame ? &*frame : nullptr) == kIOReturnSuccess;
                 if (frame) frame->mark(FrameTrace::Returned);
                 return ok;
@@ -676,7 +677,8 @@ class Host {
           }
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
-                              rq.scalars_in > 2 ? rq.in[2] : 0, frame ? &*frame : nullptr);
+                              rq.scalars_in > 2 ? rq.in[2] : 0, hide_epoch_.load(std::memory_order_relaxed),
+                              frame ? &*frame : nullptr);
           if (frame) {
             frame->mark(FrameTrace::Returned);
             frame->finish(static_cast<uint32_t>(rp.result));
@@ -3489,13 +3491,17 @@ class Host {
   // wait took to time out otherwise (which still reaches ADPF; only drawn frames enter the
   // swap-to-picture statistics).
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
-                  FrameTrace* frame = nullptr) {
+                  uint64_t epoch, FrameTrace* frame = nullptr) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0) {
-      // None: the app's layer hides too, so the panel link's pictures show under it.
+      // A replacement connection may hide while an older swap waits on its producer.
+      std::lock_guard<std::mutex> hold(present_lock_);
+      PresentStage stage(frame);
+      stage.locked();
+      hide_epoch_.fetch_add(1, std::memory_order_relaxed);
       display_out_->hide();
-      present_none(nullptr, 0, frame);
+      if (shown_surface_) stage.posted(post_present(0));
       return kIOReturnSuccess;
     }
     if (!display_out_->showing()) {
@@ -3515,7 +3521,8 @@ class Host {
     std::unique_lock<std::mutex> hold(present_lock_);
     PresentStage stage(frame);
     stage.locked();
-    if (surface == refused_surface_) return kIOReturnUnsupported;
+    if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
+      return kIOReturnUnsupported;
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented();
@@ -3752,6 +3759,7 @@ class Host {
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
+  std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw

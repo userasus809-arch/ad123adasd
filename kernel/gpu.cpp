@@ -948,12 +948,8 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
                                                        wait_value, timeout_ms, signal_name, signal_value}, &out);
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
-  if (result != 0 || !out) {
-    // Recheck the producer before the panel reads the surface.
-    event_wait(wait_name, wait_value, timeout_ms);
-    return gpulink::SwapResult::Panel;
-  }
-  return static_cast<gpulink::SwapResult>(out);
+  // The caller must retire its registered front before any recovery RPC.
+  return gpulink::swap_reply(result == 0, out);
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {

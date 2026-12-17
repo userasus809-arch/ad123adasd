@@ -1118,6 +1118,13 @@ static void test_swap() {
   check(true, true, false, true, Result::Held, 12);
   check(true, true, true, false, Result::Copied, 123);
   check(true, true, true, true, Result::Released, 123);
+  const auto released = static_cast<uint64_t>(Result::Released);
+  expect("lost swap reply cannot authorize panel read",
+         gpulink::swap_reply(false, released) == Result::Unconfirmed, 1);
+  expect("missing swap result", gpulink::swap_reply(true, 0) == Result::Unconfirmed, 1);
+  expect("invalid swap result", gpulink::swap_reply(true, released + 2) == Result::Unconfirmed, 1);
+  for (uint64_t value = 1; value <= released; ++value)
+    expect("acknowledged swap result", gpulink::swap_reply(true, value) == static_cast<Result>(value), 1);
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
