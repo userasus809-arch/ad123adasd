@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 10:28:25 +0000
+Subject: [PATCH] Runtime: keep image creation rollback handles inline
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A make creates at most one sampled and one storage view. Hold the
+two handles directly instead of allocating a temporary vector on
+the first successful view. Record a shared view only once, and
+record the sampled view before the fallible storage call. Keep the
+same destruction order on failure and the same ownership on success.
+
+Exercise storage-only creation alongside the existing sampled,
+shared and distinct cube view cases.
+
+Port the inline Made rollback handles from Next #139 to main without copying #113 ownership. The pooled-only context is absent from main and excluded. Move the same storage-only regression into the current existing make-parts test; preserve successful and failed cleanup order.
+
+No local build or regression execution. Historical source evidence is
+reported separately; current-head checks are left to upstream CI.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ .../src/tests/make_parts.rs                   | 10 ++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 19 +++++++++----------
+ 2 files changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/make_parts.rs b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
+index bccad5c732343dcdaa9c0f5401328d16bd34b980..3c0380b6839c7e7d494d6913c88ff9a27d7e9bc6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/make_parts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/make_parts.rs
+@@ -70,6 +70,16 @@
+                 "{name}"
+             );
+             drop(texture);
++            // Storage can be the only view, with no sampled rollback handle.
++            d.usage = TextureUsage::SHADER_WRITE;
++            let before = counters.metrics().image_view_creates.count;
++            let texture = device.new_texture_for_views(&d).unwrap();
++            use crate::texture::TextureObject;
++            assert_eq!(
++                counters.metrics().image_view_creates.count - before,
++                u64::from(texture.object().has_storage_view()),
++                "{name}: storage only"
++            );
+         });
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..0f6b726daea030f4ea8f59414db2f416f55fb40d 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5883,7 +5883,9 @@
+ struct Made {
+     image: Option<vk::Image>,
+     backing: Option<Backing>,
+-    views: Vec<vk::ImageView>,
++    // Record each distinct handle immediately so a failed second create rolls back the first.
++    sampled: Option<vk::ImageView>,
++    storage: Option<vk::ImageView>,
+ }
+ 
+ impl Made {
+@@ -6085,15 +6087,12 @@
+         usage: vk::ImageUsageFlags,
+     ) -> Result<(Option<vk::ImageView>, Option<vk::ImageView>), Error> {
+         let own = plan.own_views(usage);
+-        let mut view = |view_type, (format, own), components, aspect| {
++        let view = |view_type, (format, own), components, aspect| {
+             // SAFETY: the caller's contract.
+             let range = whole(aspect);
+-            let view =
+-                unsafe { image_view(core, image, view_type, format, components, range, own) }?;
+-            self.views.push(view);
+-            Ok::<_, Error>(view)
++            unsafe { image_view(core, image, view_type, format, components, range, own) }
+         };
+-        let sampled = match plan.sampled {
++        self.sampled = match plan.sampled {
+             Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
+                 view(shape.view_type, (plan.format, own), components, aspect)?,
+             ),
+@@ -6101,7 +6100,7 @@
+         };
+         // A texture written through its storage alias has no storage view here: its alias's views
+         // are the run of level elements a slot reads (`TextureObject::hold_levels`).
+-        let storage = match plan.storage.then_some((plan.format, own)) {
++        self.storage = match plan.storage.then_some((plan.format, own)) {
+             Some(format) => Some(view(
+                 storage_view_type(shape.view_type),
+                 format,
+@@ -6110,7 +6109,7 @@
+             )?),
+             None => None,
+         };
+-        Ok((sampled, storage))
++        Ok((self.sampled, self.storage))
+     }
+ 
+     /// Destroys what was made, the allocation's gauge falling with it.
+@@ -6122,7 +6121,7 @@
+         let device = &core.device;
+         // SAFETY: the caller's contract.
+         unsafe {
+-            for &view in &self.views {
++            for view in [self.sampled, self.storage].into_iter().flatten() {
+                 device.destroy_image_view(view, None);
+             }
+             if let Some(image) = self.image {
