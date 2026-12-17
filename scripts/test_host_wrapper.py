@@ -53,6 +53,7 @@ EXPECTED_HOST_ORDER = [
     "iosurfacetest",
     "plainformtest",
     "panelreadtest",
+    "displaysockettest",
     "regiontest",
     "akstest",
     "acmtest",
