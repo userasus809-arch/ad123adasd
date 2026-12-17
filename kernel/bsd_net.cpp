@@ -9,6 +9,7 @@
 #include <linux/errqueue.h>
 #include <linux/tcp.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -45,6 +47,7 @@
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
+#include "signals.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -4105,14 +4108,54 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
   char query[320];
   int n = snprintf(query, sizeof query, "getaddrinfo %.*s ^ 0 2 1 6 0", static_cast<int>(name_len), name) + 1;
   if (n <= 0 || static_cast<size_t>(n) > sizeof query) return false;
+  auto send_exact = [fd](const void* data, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    while (size) {
+      ssize_t written = send(fd, p, size, MSG_NOSIGNAL);
+      if (written < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
+      if (written <= 0) return false;
+      p += written;
+      size -= static_cast<size_t>(written);
+      if (size && guest_signal_has_pending(current_thread())) return false;
+    }
+    return true;
+  };
+  // One receive budget for the status, all answer fields and discarded bytes.
+  // Neither a successful fragment nor the next record restarts it.
+#ifndef IDROID_RESOLVER_TIMEOUT_MS
+#define IDROID_RESOLVER_TIMEOUT_MS 5000
+#endif
+  uint64_t deadline = 0;
   auto recv_exact = [&](void* dst_buf, size_t want) -> bool {
     auto* p = static_cast<uint8_t*>(dst_buf);
-    size_t got = 0;
-    while (got < want) {
-      ssize_t r = recv(fd, p + got, want - got, 0);
-      if (r < 0 && errno == EINTR) continue;
-      if (r <= 0) return false;
-      got += static_cast<size_t>(r);
+    if (want && guest_signal_has_pending(current_thread())) return false;
+    if (!deadline) {
+      timespec start{};
+      if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return false;
+      deadline = static_cast<uint64_t>(start.tv_sec) * 1000000000ull +
+                 static_cast<uint64_t>(start.tv_nsec) +
+                 static_cast<uint64_t>(IDROID_RESOLVER_TIMEOUT_MS) * 1000000ull;
+    }
+    while (want) {
+      timespec now{};
+      if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+      const uint64_t current = static_cast<uint64_t>(now.tv_sec) * 1000000000ull +
+                               static_cast<uint64_t>(now.tv_nsec);
+      if (current >= deadline) return false;
+      const uint64_t timeout_ms = (deadline - current + 999999ull) / 1000000ull;
+      pollfd wait{fd, POLLIN, 0};
+      int ready = poll(&wait, 1, timeout_ms > INT_MAX ? INT_MAX : static_cast<int>(timeout_ms));
+      if (ready < 0) {
+        if (errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
+        return false;
+      }
+      if (!ready || guest_signal_has_pending(current_thread())) return false;
+      ssize_t received = recv(fd, p, want, MSG_DONTWAIT);
+      if (received < 0 && errno == EINTR && !guest_signal_has_pending(current_thread())) continue;
+      if (received <= 0) return false;
+      p += received;
+      want -= static_cast<size_t>(received);
+      if (want && guest_signal_has_pending(current_thread())) return false;
     }
     return true;
   };
@@ -4126,7 +4169,7 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
     return true;
   };
   char status[4];
-  if (send(fd, query, n, MSG_NOSIGNAL) != n || !recv_exact(status, 4) || memcmp(status, "222", 4) != 0)
+  if (!send_exact(query, n) || !recv_exact(status, 4) || memcmp(status, "222", 4) != 0)
     return false;
   uint32_t present = 0;
   while (recv_exact(&present, sizeof present) && present) {
