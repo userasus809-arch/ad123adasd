@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 17:37:32 +0000
+Subject: [PATCH] graphics: answer texture sizing without waiting for unrelated
+ pages
+
+The heap texture size and alignment request consumes the inline shape,
+not a page or a previously created resource. Dispatch this query before
+the per-context wait. Leave resource creation, page address lookups and
+command buffers behind their existing dependencies.
+
+Hold an unrelated page job across a same-context query in the ring test
+and require the size reply before releasing that job.
+
+Upstream-Status: Pending
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
+---
+ crates/reims-vgpu/src/graphics.rs       | 10 ++++++----
+ crates/reims-vgpu/src/graphics/tests.rs |  7 +++++++
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index ff25047239e98a3f27a1e5f423202bd6b555d5a0..4392733bd028d360b19ae5631937a53849a13a07 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -4395,6 +4395,12 @@
+         {
+             return;
+         }
++        // A size query reads the shape in the message, not an object or a page
++        // of the sender. Its reply is not a fence for unrelated buffer creation.
++        if r#type == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN {
++            self.heap_texture_size(poster, message);
++            return;
++        }
+         // A message of a context whose no-copy buffer is being made on the surface worker, which
+         // it may name, is carried out after it.
+         self.wait_for_pages_buffers(poster, message);
+@@ -4413,10 +4419,6 @@
+                 self.lookup_library(poster, message);
+                 return;
+             }
+-            RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN => {
+-                self.heap_texture_size(poster, message);
+-                return;
+-            }
+             RGFX_CMD_ARGUMENT_LAYOUT => {
+                 self.argument_layout(poster, message);
+                 return;
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index 5881f76549d2726cf162835b3bed74b55366f4c4..d390ba76755199ace6c01389f0c2edd9ff994e6f 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -4264,7 +4264,14 @@
+             ..RgfxTextureDescriptor::default()
+         },
+     };
++    // The descriptor names no pages. An unfinished buffer for this same context
++    // must not hold up the size reply or require the surface worker to run first.
++    let pages = &device.control.pages_buffers;
++    let held = pages.begin(pages_context(1), 0, device.control.pool.now());
+     guest.send(&device, query.as_bytes().to_vec());
++    let answered = eventually(|| guest.event_waiting());
++    drop(held);
++    assert!(answered, "a shape query waited for unrelated pages");
+     let bytes = guest.event().expect("a SIZE_AND_ALIGN");
+     let answer = RgfxSizeAndAlign::read_from_bytes(&bytes).unwrap();
+     assert_eq!(answer.header.r#type, RGFX_EVT_SIZE_AND_ALIGN);
