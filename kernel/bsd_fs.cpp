@@ -1751,7 +1751,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       char dir_host[path::kMax];
-      path::resolve(dir_guest, true, dir_host);
+      if ((e = path::resolve(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
       char ch[path::kMax], cg[path::kMax];
       const size_t hlen = strlen(dir_host);
       const size_t glen = (dir_guest[0] == '/' && dir_guest[1] == '\0') ? 0 : strlen(dir_guest);
@@ -1775,21 +1775,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
-          const size_t nlen = strlen(de->d_name);
-          if (hbase < sizeof ch) {
-            const size_t hc = (nlen < sizeof ch - hbase) ? nlen : (sizeof ch - hbase - 1);
-            memcpy(ch + hbase, de->d_name, hc);
-            ch[hbase + hc] = '\0';
-          } else {
-            ch[0] = '\0';
+          const size_t bytes = strlen(de->d_name) + 1;
+          if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
+            pos = de->d_off;  // Never use a truncated name to look up another entry.
+            continue;
           }
-          if (gbase < sizeof cg) {
-            const size_t gc = (nlen < sizeof cg - gbase) ? nlen : (sizeof cg - gbase - 1);
-            memcpy(cg + gbase, de->d_name, gc);
-            cg[gbase + gc] = '\0';
-          } else {
-            cg[0] = '\0';
-          }
+          memcpy(ch + hbase, de->d_name, bytes);
+          memcpy(cg + gbase, de->d_name, bytes);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
@@ -1797,12 +1789,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
                                  1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
                                  /*listed=*/true);
+          if (r.err) { pos = de->d_off; continue; }
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;
-          if (r.err || len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
+          if (len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
           if (adv > left) { full = true; break; }
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
