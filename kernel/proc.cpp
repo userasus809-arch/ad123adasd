@@ -78,8 +78,10 @@ pid_t fork_guest() {
   trap::open_before_fork();
   kevent::before_fork();
   probes_before_fork();
+  vm::share_before_fork();  // last: nothing fork_guest holds is taken under its lock
   pid_t child = ::fork();
   const int saved_errno = errno;
+  vm::share_after_fork();
   probes_after_fork();
   kevent::after_fork(child == 0);
   trap::open_after_fork(child == 0);
