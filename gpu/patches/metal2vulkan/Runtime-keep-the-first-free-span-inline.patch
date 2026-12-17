@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=9E=AB=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B=E7=A7=8B?=
+ <cnmsgkqing@hotmail.com>
+Date: Wed, 16 Dec 2026 17:44:11 +0000
+Subject: [PATCH] Runtime: keep the first free span inline
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A fresh unit or long pool allocation starts with a single free span. A whole take immediately consumes it. Delay the host vector until the first split and keep that storage for subsequent fragments. Preserve first fit and the pool lifetime.
+
+Refs #5
+
+Port only the Ranges representation from Next #199. Omit context edits belonging to the unmerged long-place and concurrent-placement patches. Keep first fit, alignment, joining, overflow and lifetime unchanged; retain split storage once allocated.
+
+No local build or regression execution. Historical source evidence is
+reported separately; current-head checks are left to upstream CI.
+
+Upstream-Status: Pending
+Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
+---
+ crates/metal2vulkan-runtime/src/places.rs | 112 +++++++++++++++++-----
+ 1 file changed, 88 insertions(+), 24 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..24e839de07e9bb2b40e69271f6f8caacbf678ede 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -217,15 +217,33 @@
+ }
+ 
+ /// A block's free ranges, `start..end` by offset, no two adjacent.
+-pub(crate) struct Ranges {
+-    free: Vec<(u64, u64)>,
++/// A whole-block take alternates between one range and none. Keep those states
++/// inline until a split actually needs two ranges. Keep any split storage for reuse.
++pub(crate) enum Ranges {
++    Empty,
++    One((u64, u64)),
++    Split(Vec<(u64, u64)>),
+ }
+ 
+ impl Ranges {
+     /// `len` bytes, all free.
+     pub(crate) fn new(len: u64) -> Ranges {
+-        Ranges {
+-            free: vec![(0, len)],
++        Self::One((0, len))
++    }
++
++    pub(crate) fn free(&self) -> &[(u64, u64)] {
++        match self {
++            Self::Empty => &[],
++            Self::One(range) => std::slice::from_ref(range),
++            Self::Split(ranges) => ranges,
++        }
++    }
++
++    #[cfg(test)]
++    fn slots(&self) -> usize {
++        match self {
++            Self::Empty | Self::One(_) => 0,
++            Self::Split(ranges) => ranges.capacity(),
+         }
+     }
+ 
+@@ -238,7 +256,7 @@
+     /// The first offset that lies `base` bytes past a multiple of `align`, a power of two, less
+     /// `base`, with `len` bytes, more than 0, free from it, and the index of the range it lies in.
+     fn first_fit(&self, len: u64, align: u64, base: u64) -> Option<(usize, u64)> {
+-        (self.free.iter().enumerate()).find_map(|(index, &(start, end))| {
++        (self.free().iter().enumerate()).find_map(|(index, &(start, end))| {
+             let at = start.checked_add(base)?.checked_next_multiple_of(align)? - base;
+             (at.checked_add(len)? <= end).then_some((index, at))
+         })
+@@ -250,17 +268,27 @@
+     /// none.
+     pub(crate) fn take_from(&mut self, len: u64, align: u64, base: u64) -> Option<u64> {
+         let (index, at) = self.first_fit(len, align, base)?;
+-        let (start, end) = self.free[index];
++        let (start, end) = self.free()[index];
+         let stop = at + len;
+-        match (start < at, stop < end) {
++        let remaining = (start < at, stop < end);
++        let Self::Split(free) = self else {
++            *self = match remaining {
++                (false, false) => Self::Empty,
++                (true, false) => Self::One((start, at)),
++                (false, true) => Self::One((stop, end)),
++                (true, true) => Self::Split(vec![(start, at), (stop, end)]),
++            };
++            return Some(at);
++        };
++        match remaining {
+             (false, false) => {
+-                self.free.remove(index);
++                free.remove(index);
+             }
+-            (true, false) => self.free[index] = (start, at),
+-            (false, true) => self.free[index] = (stop, end),
++            (true, false) => free[index] = (start, at),
++            (false, true) => free[index] = (stop, end),
+             (true, true) => {
+-                self.free[index] = (start, at);
+-                self.free.insert(index + 1, (stop, end));
++                free[index] = (start, at);
++                free.insert(index + 1, (stop, end));
+             }
+         }
+         Some(at)
+@@ -269,23 +297,59 @@
+     /// Frees `offset..offset + len`, taken before, joining it to the free ranges beside it.
+     pub(crate) fn give(&mut self, offset: u64, len: u64) {
+         let end = offset + len;
+-        let index = self.free.partition_point(|&(start, _)| start < offset);
+-        let before = index > 0 && self.free[index - 1].1 == offset;
+-        let after = index < self.free.len() && self.free[index].0 == end;
++        let free = match self {
++            Self::Empty => {
++                *self = Self::One((offset, end));
++                return;
++            }
++            Self::One((a, b)) => {
++                let range = (*a, *b);
++                *self = match range {
++                    (start, stop) if stop == offset => Self::One((start, end)),
++                    (start, stop) if end == start => Self::One((offset, stop)),
++                    (start, _) if end < start => Self::Split(vec![(offset, end), range]),
++                    _ => Self::Split(vec![range, (offset, end)]),
++                };
++                return;
++            }
++            Self::Split(free) => free,
++        };
++        let index = free.partition_point(|&(start, _)| start < offset);
++        let before = index > 0 && free[index - 1].1 == offset;
++        let after = index < free.len() && free[index].0 == end;
+         match (before, after) {
+             (true, true) => {
+-                self.free[index - 1].1 = self.free[index].1;
+-                self.free.remove(index);
++                free[index - 1].1 = free[index].1;
++                free.remove(index);
+             }
+-            (true, false) => self.free[index - 1].1 = end,
+-            (false, true) => self.free[index].0 = offset,
+-            (false, false) => self.free.insert(index, (offset, end)),
++            (true, false) => free[index - 1].1 = end,
++            (false, true) => free[index].0 = offset,
++            (false, false) => free.insert(index, (offset, end)),
+         }
+     }
++}
+ 
+-    /// For the tests: the free ranges.
+-    #[cfg(test)]
+-    pub(crate) fn free(&self) -> &[(u64, u64)] {
+-        &self.free
++#[test]
++fn whole_ranges_need_no_heap_slots() {
++    assert!(std::mem::size_of::<Ranges>() <= std::mem::size_of::<Vec<(u64, u64)>>());
++    for len in [16 << 20, 24_248_320] {
++        let mut ranges = Ranges::new(len);
++        for _ in 0..32 {
++            assert_eq!(ranges.free(), &[(0, len)]);
++            assert_eq!(ranges.slots(), 0);
++            assert_eq!(ranges.take(len, 2 << 20), Some(0));
++            assert_eq!(ranges.take(1, 1), None);
++            assert_eq!(ranges.slots(), 0);
++            ranges.give(0, len);
++        }
++        // Unsplittable at this base. The next, shorter take leaves two holes.
++        assert_eq!(ranges.take_from(len, 4096, 1), None);
++        assert_eq!(ranges.take_from(4096, 4096, 1), Some(4095));
++        assert_eq!(ranges.free(), &[(0, 4095), (8191, len)]);
++        let slots = ranges.slots();
++        assert!(slots >= 2);
++        ranges.give(4095, 4096);
++        assert_eq!(ranges.free(), &[(0, len)]);
++        assert_eq!(ranges.slots(), slots);
+     }
+ }
