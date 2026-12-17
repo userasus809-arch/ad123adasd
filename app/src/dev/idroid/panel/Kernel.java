@@ -39,6 +39,8 @@ final class Kernel {
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
+    private static final java.util.Set<String> identityResetPending =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
@@ -118,6 +120,7 @@ final class Kernel {
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
         File home = home(c);
+        identityResetPending.remove(home.getPath());
         Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
@@ -832,8 +835,37 @@ final class Kernel {
         return isValidSerial(s) ? s : null;
     }
 
-    /** Default serial number for the current device (matching tools/fwprep/registry.go and macos.go). */
+    /** The persisted per-installation device identity for the current device, or null if absent. */
+    static DeviceIdentity.Info deviceIdentity(Context c) {
+        return DeviceIdentity.read(new File(home(c), "root"));
+    }
+
+    /** True after the user reset the current device's identity and before the next boot starts. */
+    static boolean isIdentityResetPending(Context c) {
+        return identityResetPending.contains(home(c).getPath());
+    }
+
+    /**
+     * Resets the persisted device identity and any manual serial override for the current device
+     * so ikernel generates fresh identifiers on the next boot, and clears MobileGestalt caches.
+     */
+    static void resetDeviceIdentity(Context c) throws IOException {
+        File home = home(c);
+        DeviceIdentity.reset(home);
+        clearMobileGestaltCache(new File(home, "root"));
+        identityResetPending.add(home.getPath());
+    }
+
+    /** Reads the persisted per-installation serial from the root's Data volume, or null if absent. */
+    static String readDeviceIdentitySerial(File root) {
+        DeviceIdentity.Info info = DeviceIdentity.read(root);
+        return info != null && isValidSerial(info.serial) ? info.serial : null;
+    }
+
+    /** Default serial number for the current installation (persisted in device-identity, or legacy fallback). */
     static String defaultSerial(Context c) {
+        String persisted = readDeviceIdentitySerial(new File(home(c), "root"));
+        if (persisted != null) return persisted;
         Device d = Device.current(c);
         if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
         if (d == Device.MAC) return DEFAULT_MAC_SERIAL;
