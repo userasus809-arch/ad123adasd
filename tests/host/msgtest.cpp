@@ -536,7 +536,14 @@ int main() {
     check(ipc::semaphore_wait(sem, 0) == 0, "and its count is still there to take");
     check(ipc::semaphore_destroy(sem) == 0, "its owner can still destroy it");
     uint32_t thread = ipc::kobject_port(mig::Kobj::kThread, 0);
+    const uint64_t key = ipc::kobject_key(thread, mig::Kobj::kThread);
+    check(key && !ipc::kobject_key(thread, mig::Kobj::kSemaphore), "worker key requires the right kind");
+    ipc::port_deallocate(thread);
+    check(!ipc::kobject_key(thread, mig::Kobj::kThread), "key lookup did not retain a send right");
+    thread = ipc::kobject_copyout_send(key, mig::Kobj::kThread);
+    check(thread && ipc::kobject_key(thread, mig::Kobj::kThread) == key, "reminted worker keeps its key");
     ipc::kobject_destroy(thread);
+    check(!ipc::kobject_key(thread, mig::Kobj::kThread), "dead worker has no key");
     check(ipc::kobject_of(thread) == mig::Kobj::kNone, "a thread's port dies with it");
   }
 

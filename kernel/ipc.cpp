@@ -2257,7 +2257,9 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
 }
 
 uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
-  IpcHold h;
+  // Worker returns and restarts only inspect the name here. No rights
+  // change, so there are no deferred wakes or handles to batch.
+  shm::Hold h(g->lock);
   Entry* e = entry(name);
   if (!e || !e->send_urefs || e->dead_urefs || e->port == kDead) return 0;
   const uint32_t id = e->port;
